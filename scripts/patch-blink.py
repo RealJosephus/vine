@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -185,9 +186,27 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
     if "u8 *host;" not in t:
         old_tlb = "struct MachineTlb {\n  i64 page;\n  u64 entry;\n};"
         assert old_tlb in t
-        t = t.replace(old_tlb, "struct MachineTlb {\n  i64 page;\n  u64 entry;\n  u8 *host;\n};", 1)
+        t = t.replace(
+            old_tlb,
+            "struct MachineTlb {\n"
+            "  i64 page;\n"
+            "  u64 entry;\n"
+            "  u8 *host;\n"
+            "  u32 addend;\n"
+            "  u64 tag;\n"
+            "};",
+            1,
+        )
     t, n = re.subn(r"struct MachineTlb tlb\[\d+\];", "struct MachineTlb tlb[256];", t)
     assert n == 1
+    if "wjit_epoch;" not in t:
+        old_sys = "  _Atomic(bool) killer;"
+        assert old_sys in t
+        t = t.replace(old_sys, "  _Atomic(bool) killer;\n  _Atomic(u32) wjit_epoch;", 1)
+    if "WasmJitTryRun(" not in t:
+        old_rst = "void ResetTlb(struct Machine *);"
+        assert old_rst in t
+        t = t.replace(old_rst, old_rst + "\nbool WasmJitTryRun(struct Machine *);", 1)
     if "icache_pc[" not in t:
         old_ic = f"u64 icache[{entries}][kInstructionBytes / 8];"
         assert old_ic in t
@@ -206,9 +225,18 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
         assert old_fill in t
         t = t.replace(
             old_fill,
-            "  m->tlb[tlbkey].page = page;\n"
-            "  m->tlb[tlbkey].entry = entry;\n"
-            "  m->tlb[tlbkey].host = GetPageAddress(m->system, entry, false);\n"
+            "  {\n"
+            "    u8 *h = GetPageAddress(m->system, entry, false);\n"
+            "    u64 tag = 0;\n"
+            "    if (h && ((entry & (PAGE_V | PAGE_U)) == (PAGE_V | PAGE_U))) {\n"
+            "      tag = (u64)page | ((entry & PAGE_RW) ? 3ULL : 1ULL);\n"
+            "    }\n"
+            "    m->tlb[tlbkey].page = page;\n"
+            "    m->tlb[tlbkey].entry = entry;\n"
+            "    m->tlb[tlbkey].host = h;\n"
+            "    m->tlb[tlbkey].addend = h ? ((u32)(uintptr_t)h - (u32)page) : 0;\n"
+            "    m->tlb[tlbkey].tag = tag;\n"
+            "  }\n"
             "  return entry;",
             1,
         )
@@ -225,12 +253,10 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
             + "\n"
             "  if (LIKELY(!m->metal)) {\n"
             "    u64 page = virt & -4096;\n"
-            "#ifdef VINE_STRICT_BUS\n"
             "    if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {\n"
             "      ResetTlb(m);\n"
             "      atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);\n"
             "    }\n"
-            "#endif\n"
             "    long tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);\n"
             "    if (LIKELY(m->tlb[tlbkey].page == page &&\n"
             "               ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {\n"
@@ -280,6 +306,11 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
         "      }"
     )
     if old_inv in t:
+        t = t.replace(
+            "  if (tlb || icache) {\n    LOCK(&s->machines_lock);",
+            "  if (tlb || icache) {\n    atomic_fetch_add_explicit(&s->wjit_epoch, 1, memory_order_release);\n    LOCK(&s->machines_lock);",
+            1,
+        )
         t = t.replace(
             old_inv,
             "      if (m == g_machine) {\n"
@@ -414,6 +445,9 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
             "      continue;\n"
             "    }\n"
             "    if (LIKELY(m->mode.omode == XED_MODE_LONG)) {\n"
+            "#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)\n"
+            "      if (WasmJitTryRun(m)) continue;\n"
+            "#endif\n"
             "      for (int burst = 64; burst--;) {\n"
             "        u64 pc = m->ip;\n"
             "        unsigned key = (unsigned)pc & (ARRAYLEN(m->opcache->icache) - 1);\n"
@@ -496,87 +530,10 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
         )
         a1.write_text(t, encoding="utf-8")
 
-    # 4. bus.c: avoid seq_cst Wasm atomic XCHG/STLR barriers on non-LOCK Load*/Store* unless -DVINE_STRICT_BUS
-    bus = root / "blink" / "bus.c"
-    t = bus.read_text(encoding="utf-8")
-    if "VINE_STRICT_BUS" not in t:
-        for old, repl in (
-            (
-                "i64 Load8(const u8 p[1]) {\n"
-                "  return atomic_load_explicit((_Atomic(u8) *)p, memory_order_acquire);\n"
-                "}",
-                "i64 Load8(const u8 p[1]) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  return p[0];\n"
-                "#else\n"
-                "  return atomic_load_explicit((_Atomic(u8) *)p, memory_order_acquire);\n"
-                "#endif\n"
-                "}",
-            ),
-            (
-                "i64 Load16(const u8 p[2]) {\n  i64 z;",
-                "i64 Load16(const u8 p[2]) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  return Read16(p);\n"
-                "#endif\n"
-                "  i64 z;",
-            ),
-            (
-                "i64 Load32(const u8 p[4]) {\n  i64 z;",
-                "i64 Load32(const u8 p[4]) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  return Read32(p);\n"
-                "#endif\n"
-                "  i64 z;",
-            ),
-            (
-                "i64 Load64(const u8 p[8]) {\n  i64 z;",
-                "i64 Load64(const u8 p[8]) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  return Read64(p);\n"
-                "#endif\n"
-                "  i64 z;",
-            ),
-            (
-                "void Store8(u8 p[1], u64 x) {\n"
-                "  atomic_store_explicit((_Atomic(u8) *)p, x, memory_order_release);\n"
-                "}",
-                "void Store8(u8 p[1], u64 x) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  p[0] = x;\n"
-                "#else\n"
-                "  atomic_store_explicit((_Atomic(u8) *)p, x, memory_order_release);\n"
-                "#endif\n"
-                "}",
-            ),
-            (
-                "void Store16(u8 p[2], u64 x) {",
-                "void Store16(u8 p[2], u64 x) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  Write16(p, x);\n"
-                "  return;\n"
-                "#endif",
-            ),
-            (
-                "void Store32(u8 p[4], u64 x) {",
-                "void Store32(u8 p[4], u64 x) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  Write32(p, x);\n"
-                "  return;\n"
-                "#endif",
-            ),
-            (
-                "void Store64(u8 p[8], u64 x) {",
-                "void Store64(u8 p[8], u64 x) {\n"
-                "#if defined(__wasm__) && !defined(VINE_STRICT_BUS)\n"
-                "  Write64(p, x);\n"
-                "  return;\n"
-                "#endif",
-            ),
-        ):
-            assert old in t, f"missing anchor in bus.c: {old[:40]}"
-            t = t.replace(old, repl, 1)
-        bus.write_text(t, encoding="utf-8")
+    # 4. Install dynamic x86-64 -> WebAssembly JIT backend
+    jit_src = Path(__file__).resolve().parent / "wasm_jit.c"
+    if jit_src.exists():
+        shutil.copyfile(jit_src, root / "blink" / "wasm_jit.c")
 
 
 def patch_wasm(root: Path) -> None:

@@ -3696,6 +3696,29 @@ void vine_plat_call_core(uint64_t entry,
     ((core_tramp_fn)(uintptr_t)g_core_tramp)(a1, a2, a3, a4, a5, tbl, entry);
 }
 
+static void protect_exec_sections(void)
+{
+    if (!g_base || !g_img_size)
+        return;
+    u32 nsec = rd16(g_base + g_pe + 6);
+    u32 optsz = rd16(g_base + g_pe + 20);
+    const u8 *sec = g_base + g_pe + 24 + optsz;
+    for (u32 s = 0; s < nsec; s++) {
+        u32 chars = rd32(sec + s * 40 + 36);
+        /* Match Windows loader: non-writable executable sections are PROT_READ | PROT_EXEC */
+        if ((chars & 0x20000000u) && !(chars & 0x80000000u)) {
+            u32 va = rd32(sec + s * 40 + 12);
+            u32 vsz = rd32(sec + s * 40 + 8);
+            if (!vsz || (va & 0xfffu))
+                continue;
+            u64 len = ((u64)vsz + 0xfffULL) & ~0xfffULL;
+            if (va + len > g_img_size)
+                len = g_img_size - va;
+            mprotect(g_base + va, (size_t)len, PROT_READ | PROT_EXEC);
+        }
+    }
+}
+
 int vine_plat_load_dll(const char *path, uint64_t *out_base)
 {
     if (!out_base) {
@@ -3759,6 +3782,7 @@ int vine_plat_load_dll(const char *path, uint64_t *out_base)
     setup_teb();
     if (getenv("VINE_NATIVE_FAULT") != NULL)
         install_fault_handler();
+    protect_exec_sections();
     run_tls_callbacks();
     run_dllmain();
 

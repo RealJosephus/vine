@@ -85,7 +85,7 @@ jobs:
           node --test tests/node/binding.test.mjs
 
   wasm-bench:
-    name: wasm-bench (paired A/B/C on same runner)
+    name: wasm-bench (paired no-jit vs wasm-jit on same runner)
     if: github.event_name == 'workflow_dispatch' && inputs.target == 'wasm-bench'
     runs-on: ubuntu-latest
     steps:
@@ -94,29 +94,35 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build baseline (a), fast-strict (b), and fast-bus (c) wasm runtimes
-        run: |
-          VINE_BLINK_FAST=0 BLINK_DIR=/tmp/blinkA sh scripts/build-wasm-runtime.sh build/a
-          VINE_BLINK_FAST=1 WASM_CFLAGS='-DVINE_STRICT_BUS' BLINK_DIR=/tmp/blinkB sh scripts/build-wasm-runtime.sh build/b
-          VINE_BLINK_FAST=1 BLINK_DIR=/tmp/blinkC sh scripts/build-wasm-runtime.sh build/c
-      - name: Paired timing of live CDM key extraction (a b c a b c)
-        timeout-minutes: 30
+      - name: Build wasm runtime with dynamic Wasm JIT
+        run: sh scripts/build-wasm-runtime.sh build/wasm
+      - name: Paired timing (no_jit vs wasm_jit, 2 rounds)
+        timeout-minutes: 20
         run: |
           rm -f vendor/widevinecdm.dll
           lscpu | grep -E 'Model name|^CPU\(s\)' || true
           for round in 1 2; do
-            for v in a b c; do
-              mkdir -p out/$v
+            for mode in no_jit wasm_jit; do
+              mkdir -p out/$mode
+              if [ "$mode" = "no_jit" ]; then
+                export BLINK_NO_WASM_JIT=1 BLINK_WASM_JIT_STATS=0
+              else
+                export BLINK_NO_WASM_JIT=0 BLINK_WASM_JIT_STATS=1
+              fi
               start=$(date +%s%3N)
-              python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$v -- \
-                env VINE_NATIVE_FAULT=1 node build/$v/blink.js -m build/$v/vine-x86_64-musl extract \
-                --pssh-file out/$v/pssh.bin --request-file out/$v/license-request.bin \
-                --license-file out/$v/license-response.bin \
-                --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$v > out/$v/log.txt 2>&1
+              python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$mode -- \
+                env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl extract \
+                --pssh-file out/$mode/pssh.bin --request-file out/$mode/license-request.bin \
+                --license-file out/$mode/license-response.bin \
+                --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$mode > out/$mode/log.txt 2>&1
               end=$(date +%s%3N)
               ms=$((end-start))
-              stats=$(grep '^stats' out/$v/log.txt || true)
-              echo "BENCH round=$round variant=$v wall_ms=$ms $stats" | tee -a "$GITHUB_STEP_SUMMARY"
+              stats=$(grep '^stats' out/$mode/log.txt || true)
+              wjit=$(grep '\[wjit\] SUMMARY' out/$mode/log.txt | tail -1 || grep '\[wjit\]' out/$mode/log.txt | tail -3 | tr '\n' ' ' || true)
+              echo "BENCH round=$round mode=$mode wall_ms=$ms $stats $wjit" | tee -a "$GITHUB_STEP_SUMMARY"
+              if [ "$round" = "1" ] && [ "$mode" = "wasm_jit" ]; then
+                grep '\[wjit\]' out/$mode/log.txt | tail -25 || true
+              fi
             done
           done
           echo "::notice title=wasm-bench::$(tr '\n' '; ' < "$GITHUB_STEP_SUMMARY")"
