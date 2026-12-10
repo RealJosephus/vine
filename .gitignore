@@ -7,4 +7,11 @@ dist/
 out/
 junit*.xml
 *.so
+*.a
+*.lib
+*.exp
+*.pdb
+*.exe
+*.dll
+!vendor/widevinecdm.dll
 vine-native

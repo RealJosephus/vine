@@ -1,15 +1,12 @@
-"""Test-vector descriptor: the public KID/KEY pair plus how to reach the licence."""
+"""Test-vector JSON loader."""
 from __future__ import annotations
 
 import base64
 import json
 import os
 
-from . import pssh
-
 
 def _decode_init_data(text: str) -> bytes:
-    """The field is hex in some vector files and base64 in others."""
     compact = "".join(text.split())
     try:
         return bytes.fromhex(compact)
@@ -31,7 +28,21 @@ def load(path: str) -> dict:
     if raw.get("pssh"):
         raw["psshBytes"] = _decode_init_data(raw["pssh"])
     else:
-        raw["psshBytes"] = pssh.widevine(raw["kid"])
+        from . import pssh_build
+        raw["psshBytes"] = pssh_build(raw["kid"])
     if raw.get("keyHex"):
         raw["keyHex"] = raw["keyHex"].lower()
     return raw
+
+
+def sample_bytes(descriptor: dict) -> bytes | None:
+    names = descriptor.get("sample") or []
+    if isinstance(names, str):
+        names = [names]
+    chunks = []
+    for name in names:
+        path = os.path.join(descriptor.get("dir", "."), name)
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                chunks.append(fh.read())
+    return b"".join(chunks) or None

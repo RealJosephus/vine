@@ -1,10 +1,4 @@
-"""Licence exchange.
-
-The request body is the CDM's signed challenge; the response is opaque to us and
-is handed straight back to `UpdateSession`.  Both a direct POST and a
-file-handoff mode are supported, the latter for hosts where the Python process
-has no usable network stack.
-"""
+"""Optional HTTP / file-handoff licence exchange helper."""
 from __future__ import annotations
 
 import os
@@ -24,16 +18,17 @@ def post(url: str, body: bytes, *, token: str | None = None,
 
 def handoff(request_path: str, response_path: str, body: bytes,
             *, timeout: float = 120.0) -> bytes:
-    """Write the challenge, then wait for an external tool to drop the answer."""
-    with open(request_path, "wb") as fh:
+    tmp = request_path + ".tmp"
+    with open(tmp, "wb") as fh:
         fh.write(body)
+    os.replace(tmp, request_path)
     deadline = time.time() + timeout
     while time.time() < deadline:
         if os.path.exists(response_path) and os.path.getsize(response_path):
             with open(response_path, "rb") as fh:
                 return fh.read()
-        time.sleep(0.2)
-    raise TimeoutError("no licence response at %s" % response_path)
+        time.sleep(0.05)
+    raise TimeoutError(f"no licence response at {response_path}")
 
 
 def exchange(body: bytes, *, url: str | None = None, token: str | None = None,

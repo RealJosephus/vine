@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vine"
-version = "1.0.0"
-description = "Host for widevinecdm.dll: licence to content key across Windows, Linux, Wine, and macOS"
+version = "2.0.0"
+description = "Thin Python binding for the vine native Widevine runtime"
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = []
@@ -19,6 +19,5 @@ vine = "vine.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-q"
+[tool.setuptools.package-data]
+vine = ["*.so", "*.dll", "*.dylib"]

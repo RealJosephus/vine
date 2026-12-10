@@ -1,0 +1,51 @@
+CC      ?= cc
+CFLAGS  ?= -O3 -Wall -Wextra -Iinclude
+LDFLAGS ?=
+LDLIBS  ?= -lpthread
+OUT     ?= build
+
+CORE_SRCS := runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c
+
+ifeq ($(TARGET_OS),windows)
+  PLAT_SRC := runtime/pe_win32.c
+  SHLIB    := $(OUT)/vine.dll
+  CLI_BIN  := $(OUT)/vine.exe
+  TEST_BIN := $(OUT)/test_vine.exe
+  LDLIBS   :=
+  SHFLAGS  := -shared -DVINE_BUILDING_SHARED
+  STFLAGS  := -DVINE_STATIC
+else
+  PLAT_SRC := runtime/pe_linux.c
+  SHLIB    := $(OUT)/libvine.so
+  CLI_BIN  := $(OUT)/vine
+  TEST_BIN := $(OUT)/test_vine
+  SHFLAGS  := -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED
+  STFLAGS  := -rdynamic
+endif
+
+ALL_SRCS := $(CORE_SRCS) $(PLAT_SRC)
+
+.PHONY: all clean shared cli test
+
+all: shared cli test
+
+$(OUT):
+	mkdir -p $(OUT)
+
+shared: $(SHLIB)
+
+$(SHLIB): $(ALL_SRCS) include/vine.h runtime/vine_internal.h | $(OUT)
+	$(CC) $(CFLAGS) $(SHFLAGS) -o $@ $(ALL_SRCS) $(LDFLAGS) $(LDLIBS)
+
+cli: $(CLI_BIN)
+
+$(CLI_BIN): $(ALL_SRCS) cli/main.c include/vine.h runtime/vine_internal.h | $(OUT)
+	$(CC) $(CFLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
+
+test: $(TEST_BIN)
+
+$(TEST_BIN): $(ALL_SRCS) tests/test_vine.c include/vine.h runtime/vine_internal.h | $(OUT)
+	$(CC) $(CFLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) tests/test_vine.c $(LDFLAGS) $(LDLIBS)
+
+clean:
+	rm -rf $(OUT)

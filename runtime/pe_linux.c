@@ -1,3 +1,5 @@
+#if !defined(_WIN32)
+
 /* vine native: run the Windows CDM inside a Linux process, without Wine.
  *
  * The image is mapped at its preferred base, imports are bound to a small
@@ -28,6 +30,8 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+#include "vine_internal.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -207,7 +211,7 @@ static MSA void trace_hit(u64 id)
 
 static void *make_trace(const char *dll, const char *name, void *target)
 {
-    if (g_ntthunks >= 4096)
+    if (!g_tthunks || g_ntthunks >= 4096)
         return target;
     int id = g_ntthunks++;
     snprintf(g_tname[id], sizeof g_tname[id], "%s!%s", dll, name);
@@ -402,6 +406,29 @@ static __attribute__((noinline)) void set_last_error(u32 e) { cur_teb()->last_er
 
 /* ------------------------------------------------------------ posix bits */
 
+static __thread u32 t_cached_tid;
+static u32 g_cached_pid;
+
+static inline u32 fast_tid(void)
+{
+    u32 t = t_cached_tid;
+    if (__builtin_expect(!t, 0)) {
+        t = (u32)syscall(SYS_gettid);
+        t_cached_tid = t;
+    }
+    return t;
+}
+
+static inline u32 fast_pid(void)
+{
+    u32 p = g_cached_pid;
+    if (__builtin_expect(!p, 0)) {
+        p = (u32)getpid();
+        g_cached_pid = p;
+    }
+    return p;
+}
+
 static u64 now_ms(void)
 {
     struct timespec ts;
@@ -562,8 +589,8 @@ static MSA int s_HeapFree(void *heap, u32 flags, void *p)
         HeapHdr *h = (HeapHdr *)p - 1;
         pthread_mutex_lock(&g_heap_lock);
         heap_unlink_locked(h);
-        free(h);
         pthread_mutex_unlock(&g_heap_lock);
+        free(h);
     }
     return 1;
 }
@@ -883,9 +910,9 @@ static MSA u64 s_VirtualQuery(const void *addr, void *info, u64 len)
 static MSA u32 s_GetLastError(void) { return get_last_error(); }
 static MSA void s_SetLastError(u32 e) { set_last_error(e); }
 static MSA void *s_GetCurrentProcess(void) { return (void *)-1; }
-static MSA u32 s_GetCurrentProcessId(void) { return (u32)getpid(); }
+static MSA u32 s_GetCurrentProcessId(void) { return fast_pid(); }
 static MSA void *s_GetCurrentThread(void) { return (void *)-2; }
-static MSA u32 s_GetCurrentThreadId(void) { return (u32)syscall(SYS_gettid); }
+static MSA u32 s_GetCurrentThreadId(void) { return fast_tid(); }
 static MSA u32 s_GetThreadId(void *h);
 static MSA int s_IsDebuggerPresent(void) { return 0; }
 static MSA u64 s_EncodePointer(u64 p) { return p; }
@@ -947,7 +974,7 @@ static MSA void s_EnterCriticalSection(void *cs)
                 (unsigned long long)(ra - (u64)(uintptr_t)g_base));
         _exit(73);
     }
-    u32 tid = (u32)syscall(SYS_gettid);
+    u32 tid = fast_tid();
     for (;;) {
         u32 v = __atomic_load_n((u32 *)cs, __ATOMIC_ACQUIRE);
         if (v == 0 && __atomic_compare_exchange_n((u32 *)cs, &v, tid, 0,
@@ -964,7 +991,7 @@ static MSA void s_EnterCriticalSection(void *cs)
 static MSA void s_LeaveCriticalSection(void *cs)
 {
     CS_LOG("leave", cs);
-    u32 tid = (u32)syscall(SYS_gettid);
+    u32 tid = fast_tid();
     if (*(u32 *)cs == tid) {
         if (((u32 *)cs)[1]) {
             ((u32 *)cs)[1]--;
@@ -977,7 +1004,7 @@ static MSA void s_LeaveCriticalSection(void *cs)
 static MSA int s_TryEnterCriticalSection(void *cs)
 {
     CS_LOG("try", cs);
-    u32 tid = (u32)syscall(SYS_gettid);
+    u32 tid = fast_tid();
     u32 v = __atomic_load_n((u32 *)cs, __ATOMIC_ACQUIRE);
     if (v == tid) {
         ((u32 *)cs)[1]++;
@@ -2582,6 +2609,10 @@ static int map_image(const char *path)
         }
     }
 
+    free(g_file);
+    g_file = NULL;
+    g_file_len = 0;
+
     VLOG("[native] image %s base %p size %#llx (preferred %#llx)\n", path,
          (void *)g_base, (unsigned long long)g_img_size,
          (unsigned long long)g_pref_base);
@@ -2630,6 +2661,7 @@ static void init_thread_teb(Teb *t)
     t->self = (u64)(uintptr_t)t;
     t->pid = (u32)getpid();
     t->tid = (u32)syscall(SYS_gettid);
+    t_cached_tid = t->tid;
     t->peb = (u64)(uintptr_t)&g_peb;
     t->hidden_from_debugger = 0;
     if (g_teb_key_ready)
@@ -3150,9 +3182,9 @@ static void on_sigill(int sig, siginfo_t *si, void *uc)
 
 static void patch_direct_syscalls(void)
 {
-    u32 nsec = rd16(g_file + g_pe + 6);
-    u32 optsz = rd16(g_file + g_pe + 20);
-    const u8 *sec = g_file + g_pe + 24 + optsz;
+    u32 nsec = rd16(g_base + g_pe + 6);
+    u32 optsz = rd16(g_base + g_pe + 20);
+    const u8 *sec = g_base + g_pe + 24 + optsz;
     g_npatched = 0;
     for (u32 s = 0; s < nsec; s++) {
         u32 chars = rd32(sec + s * 40 + 36);
@@ -3362,7 +3394,7 @@ static void fault(int sig, siginfo_t *si, void *uc)
         if (write(2, buf, (size_t)n) < 0)
             return;
     }
-    if (rip >= (unsigned long long)(uintptr_t)g_tthunks &&
+    if (g_tthunks && rip >= (unsigned long long)(uintptr_t)g_tthunks &&
         rip < (unsigned long long)(uintptr_t)g_tthunks + (1 << 20)) {
         n = snprintf(buf, sizeof buf, "  in trace thunks +%#llx\n",
                      rip - (unsigned long long)(uintptr_t)g_tthunks);
@@ -3447,417 +3479,41 @@ static void run_dllmain(void)
     VLOG("[native] dllmain %d\n", r);
 }
 
-/* ---------------------------------------------------------------- host */
+/* --------------------------------------------------- vine_plat backend */
 
-typedef struct { void **vtbl; u8 *data; u32 cap; u32 size; } Buf;
-
-static MSA void b_destroy(Buf *b) { free(b->data); free(b); }
-static MSA void b_set_size(Buf *b, u32 n)
-{
-    if (n > b->cap) {
-        b->data = realloc(b->data, n);
-        b->cap = n;
-    }
-    b->size = n;
-}
-static MSA void *b_data(Buf *b) { return b->data; }
-static MSA u32 b_size(Buf *b) { return b->size; }
-
-
-
-static MSA u64 b_overrun(void)
-{
-    fprintf(stderr, "[buffer] vtable slot past the end\n");
-    _exit(72);
-}
-
-static void *g_buf_vtbl[16] = {(void *)b_destroy, (void *)b_set_size,
-                               (void *)b_data, (void *)b_size,
-                               (void *)b_overrun, (void *)b_overrun,
-                               (void *)b_overrun, (void *)b_overrun,
-                               (void *)b_overrun, (void *)b_overrun,
-                               (void *)b_overrun, (void *)b_overrun,
-                               (void *)b_overrun, (void *)b_overrun,
-                               (void *)b_overrun, (void *)b_overrun};
-
-typedef struct {
-    void **vtbl;
-    int initialized;
-    int ntimers;
-    struct { u64 due; void *ctx; } timers[64];
-    void *cdm;
-    char session[128];
-} Host;
-
-static Host g_host;
-static void **g_cdm_vtbl;
-static void *g_cdm;
-static u8 *g_challenge;
-static u32 g_challenge_len;
 static u8 *g_core_tramp;
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_probe_pipe[2] = {-1, -1};
 
-typedef struct {
-    void (*on_set_timer)(i64 delay_ms, void *ctx);
-    void (*on_initialized)(int ok);
-    void (*on_new_session)(u32 promise, const char *sid, u32 sid_len);
-    void (*on_reject)(u32 promise, u32 exc, u32 sys_code, const char *msg, u32 msg_len);
-    void (*on_message)(const char *sid, u32 sid_len, u32 mtype, const u8 *msg, u32 msg_len);
-    void (*on_keys)(const char *sid, u32 sid_len, int has_new, const void *keys, u32 count);
-    void (*on_platform)(const char *service, u32 sn, const char *challenge, u32 cn);
-    void (*on_query_op)(void);
-    void (*on_storage)(u32 version);
-    void (*on_get_host)(int version);
-} VineHostCallbacks;
-
-static VineHostCallbacks g_py_cbs;
-static int g_has_py_cbs;
-
-static MSA void *h_allocate(Host *h, u32 cap)
+static int span_cmp(const void *a, const void *b)
 {
-    (void)h;
-    if (!g_has_py_cbs)
-        printf("[host] Allocate(%u)\n", cap);
-    Buf *b = calloc(1, sizeof *b);
-    b->vtbl = g_buf_vtbl;
-    b->cap = cap ? cap : 1;
-    b->data = calloc(1, b->cap);
-    return b;
+    const vine_span *sa = (const vine_span *)a;
+    const vine_span *sb = (const vine_span *)b;
+    if (sa->lo < sb->lo) return -1;
+    if (sa->lo > sb->lo) return 1;
+    if (sa->hi < sb->hi) return -1;
+    if (sa->hi > sb->hi) return 1;
+    return 0;
 }
 
-static MSA void h_set_timer(Host *h, i64 delay, void *ctx)
+static size_t merge_spans(vine_span *spans, size_t n)
 {
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_set_timer)
-            g_py_cbs.on_set_timer(delay, ctx);
-        return;
-    }
-    if (h->ntimers < 64) {
-        h->timers[h->ntimers].due = now_ms() + (u64)(delay > 0 ? delay : 0);
-        h->timers[h->ntimers].ctx = ctx;
-        h->ntimers++;
-    }
-}
-
-static MSA double h_wall_time(Host *h)
-{
-    (void)h;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
-static MSA void h_initialized(Host *h, int ok)
-{
-    int flag = (ok & 0xff) ? 1 : 0;
-    h->initialized = flag ? 1 : -1;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_initialized)
-            g_py_cbs.on_initialized(flag);
-        return;
-    }
-    printf("[cdm] OnInitialized(%d)\n", flag);
-}
-
-static MSA void h_resolve(Host *h, u32 id)
-{
-    (void)h;
-    if (!g_has_py_cbs)
-        printf("[cdm] OnResolvePromise(%u)\n", id);
-}
-
-static MSA void h_new_session(Host *h, u32 id, const char *sid, u32 n)
-{
-    (void)h;
-    u32 k = n < 127 ? n : 127;
-    if (sid && k)
-        memcpy(g_host.session, sid, k);
-    g_host.session[k] = 0;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_new_session)
-            g_py_cbs.on_new_session(id, sid, n);
-        return;
-    }
-    printf("[cdm] OnResolveNewSessionPromise(%u, %u bytes)\n", id, n);
-}
-
-static MSA void h_reject(Host *h, u32 id, u32 exc, u32 code, const char *msg, u32 n)
-{
-    (void)h;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_reject)
-            g_py_cbs.on_reject(id, exc, code, msg, n);
-        return;
-    }
-    printf("[cdm] OnRejectPromise(%u, exc %u, code %u, %.*s)\n", id, exc, code,
-           (int)n, msg);
-}
-
-static MSA void h_message(Host *h, const char *sid, u32 sid_n, u32 type,
-                          const u8 *msg, u32 n)
-{
-    (void)h;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_message)
-            g_py_cbs.on_message(sid, sid_n, type, msg, n);
-        return;
-    }
-    free(g_challenge);
-    g_challenge = malloc(n ? n : 1);
-    if (msg && n)
-        memcpy(g_challenge, msg, n);
-    g_challenge_len = n;
-    printf("[cdm] OnSessionMessage(type %u, %u bytes)\n", type, n);
-}
-
-static MSA void h_keys(Host *h, const char *sid, u32 sid_n, int has_new,
-                       const void *keys, u32 count)
-{
-    (void)h;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_keys)
-            g_py_cbs.on_keys(sid, sid_n, has_new, keys, count);
-        return;
-    }
-    printf("[cdm] OnSessionKeysChange(%u keys)\n", count);
-    const u8 *p = keys;
-    for (u32 i = 0; i < count; i++) {
-        const u8 *e = p + i * 24;
-        u64 kid = rd64(e);
-        u32 kid_n = rd32(e + 8);
-        u32 status = rd32(e + 12);
-        printf("      key[%u] kid %u bytes status %u\n", i, kid_n, status);
-        (void)kid;
-    }
-}
-
-static MSA void h_noop2(Host *h, u32 a) { (void)h; (void)a; }
-static MSA void h_noop3(Host *h, u32 a, u32 b) { (void)h; (void)a; (void)b; }
-static MSA void h_noop4(Host *h, const char *s, u32 a, u32 b) { (void)h; (void)s; (void)a; (void)b; }
-static MSA void h_noop_expiry(Host *h, const char *s, u32 a, double d)
-{
-    (void)h; (void)s; (void)a; (void)d;
-}
-static MSA void h_noop_keys(Host *h, u32 a, u64 b) { (void)h; (void)a; (void)b; }
-
-static MSA void h_platform(Host *h, const char *service, u32 sn, const char *challenge,
-                           u32 cn)
-{
-    (void)h;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_platform)
-            g_py_cbs.on_platform(service, sn, challenge, cn);
-        return;
-    }
-    printf("[host] SendPlatformChallenge\n");
-    if (g_cdm)
-        ((void (MSA *)(void *, void *, u32, void *, u32, void *, u32))g_cdm_vtbl[16])(
-            g_cdm, NULL, 0, NULL, 0, NULL, 0);
-}
-
-static MSA void h_query_output(Host *h)
-{
-    (void)h;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_query_op)
-            g_py_cbs.on_query_op();
-        return;
-    }
-    if (g_cdm)
-        ((void (MSA *)(void *, u32, u32, u32))g_cdm_vtbl[17])(g_cdm, 0, 0, 0);
-}
-
-static MSA void *h_fileio(Host *h, void *client) { (void)h; (void)client; return NULL; }
-
-static MSA void h_storage(Host *h, u32 version)
-{
-    (void)h;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_storage)
-            g_py_cbs.on_storage(version);
-        return;
-    }
-    if (!g_cdm)
-        return;
-    static const char id[] = "vine-native-01";
-    ((void (MSA *)(void *, u32, const char *, u32))g_cdm_vtbl[18])(g_cdm, version, id,
-                                                                  (u32)sizeof id - 1);
-}
-
-
-
-static MSA u64 h_overrun(void)
-{
-    fprintf(stderr, "[host] vtable slot past the end\n");
-    _exit(71);
-}
-
-static void *g_host_vtbl[64] = {
-    (void *)h_allocate, (void *)h_set_timer, (void *)h_wall_time, (void *)h_initialized,
-    (void *)h_resolve, (void *)h_new_session, (void *)h_noop2, (void *)h_reject,
-    (void *)h_message, (void *)h_keys, (void *)h_noop_expiry, (void *)h_noop4,
-    (void *)h_platform, (void *)h_noop2, (void *)h_query_output, (void *)h_noop3,
-    (void *)h_fileio, (void *)h_storage, (void *)h_noop_keys,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-    (void *)h_overrun, (void *)h_overrun, (void *)h_overrun, (void *)h_overrun,
-};
-
-static MSA void *get_host(int version, void *user)
-{
-    (void)user;
-    if (g_has_py_cbs) {
-        if (g_py_cbs.on_get_host)
-            g_py_cbs.on_get_host(version);
-        return &g_host;
-    }
-    printf("[host] GetCdmHost(%d)\n", version);
-    return &g_host;
-}
-
-/* ----------------------------------------------------------- shared api */
-
-static u64 g_core_tbl;
-static u64 g_core_entry;
-
-static void init_core_tramp(void)
-{
-    u8 *p = g_core_tramp;
-    u64 tbl_addr = (u64)(uintptr_t)&g_core_tbl;
-    u64 ent_addr = (u64)(uintptr_t)&g_core_entry;
-    /* mov rax, &g_core_tbl; mov rax, [rax]; mov r11, &g_core_entry; mov r11, [r11]; jmp r11 */
-    p[0] = 0x48; p[1] = 0xB8; memcpy(p + 2, &tbl_addr, 8);
-    p[10] = 0x48; p[11] = 0x8B; p[12] = 0x00;
-    p[13] = 0x49; p[14] = 0xBB; memcpy(p + 15, &ent_addr, 8);
-    p[23] = 0x4D; p[24] = 0x8B; p[25] = 0x1B;
-    p[26] = 0x41; p[27] = 0xFF; p[28] = 0xE3;
-}
-
-static int vine_init_runtime(const char *dll, int install_faults)
-{
-    if (g_base)
-        return 1;
-    g_thunks = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_thunks == MAP_FAILED) {
-        fprintf(stderr, "[native] thunk page failed\n");
-        return 0;
-    }
-    g_tthunks = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_tthunks == MAP_FAILED) {
-        fprintf(stderr, "[native] trace page failed\n");
-        return 0;
-    }
-    g_core_tramp = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_core_tramp == MAP_FAILED) {
-        fprintf(stderr, "[native] core trampoline page failed\n");
-        return 0;
-    }
-    init_core_tramp();
-    g_main_tid = (u32)syscall(SYS_gettid);
-    g_trace = getenv("VINE_TRACE") != NULL;
-    g_cs_log = getenv("VINE_CS") != NULL;
-    g_nt_log = getenv("VINE_NT") != NULL;
-    if (!g_teb_key_ready && pthread_key_create(&g_teb_key, NULL) == 0)
-        g_teb_key_ready = 1;
-    pthread_mutex_init(&g_once.lock, NULL);
-    g_host.vtbl = g_host_vtbl;
-
-    if (!map_image(dll))
-        return 0;
-    bind_imports();
-    setup_teb();
-    if (install_faults)
-        install_fault_handler();
-    run_tls_callbacks();
-    run_dllmain();
-    return 1;
-}
-
-EXPORT(u64) vine_load(const char *dll_path)
-{
-    g_verbose = getenv("VINE_DEBUG") != NULL;
-    if (!vine_init_runtime(dll_path, getenv("VINE_NATIVE_FAULT") != NULL))
-        return 0;
-    return (u64)(uintptr_t)g_base;
-}
-
-EXPORT(u64) vine_symbol(u64 handle, const char *name)
-{
-    (void)handle;
-    if (!g_base || !name)
-        return 0;
-    u32 rva = export_rva(name);
-    return rva ? (u64)(uintptr_t)(g_base + rva) : 0;
-}
-
-EXPORT(u64) vine_set_host_callbacks(const VineHostCallbacks *cbs)
-{
-    memset(&g_host, 0, sizeof g_host);
-    g_host.vtbl = g_host_vtbl;
-    if (cbs) {
-        g_py_cbs = *cbs;
-        g_has_py_cbs = 1;
-    } else {
-        memset(&g_py_cbs, 0, sizeof g_py_cbs);
-        g_has_py_cbs = 0;
-    }
-    return (u64)(uintptr_t)get_host;
-}
-
-EXPORT(u64) vine_call_ms(u64 fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7)
-{
-    typedef u64 (MSA * f_t)(u64, u64, u64, u64, u64, u64, u64);
-    return ((f_t)(uintptr_t)fn)(a1, a2, a3, a4, a5, a6, a7);
-}
-
-EXPORT(void) vine_call_core(u64 entry, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 tbl)
-{
-    g_core_tbl = tbl;
-    g_core_entry = entry;
-    typedef void (MSA * core_fn)(u64, u64, u64, u64, u64);
-    ((core_fn)(uintptr_t)g_core_tramp)(a1, a2, a3, a4, a5);
-}
-
-EXPORT(int) vine_regions(u64 *out_pairs, int max_pairs)
-{
-    if (!out_pairs || max_pairs <= 0)
-        return 0;
-    int n = 0;
-    if (g_base && g_img_size && n < max_pairs) {
-        out_pairs[n * 2] = (u64)(uintptr_t)g_base;
-        out_pairs[n * 2 + 1] = (u64)(uintptr_t)g_base + g_img_size;
-        n++;
-    }
-    pthread_mutex_lock(&g_vm_lock);
-    for (int i = 0; i < g_ncomm && n < max_pairs; i++) {
-        if (g_comm[i].hi > g_comm[i].lo) {
-            out_pairs[n * 2] = g_comm[i].lo;
-            out_pairs[n * 2 + 1] = g_comm[i].hi;
-            n++;
+    if (n <= 1)
+        return n;
+    qsort(spans, n, sizeof *spans, span_cmp);
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (spans[i].hi <= spans[i].lo)
+            continue;
+        if (w > 0 && spans[i].lo <= spans[w - 1].hi) {
+            if (spans[i].hi > spans[w - 1].hi)
+                spans[w - 1].hi = spans[i].hi;
+        } else {
+            spans[w++] = spans[i];
         }
     }
-    pthread_mutex_unlock(&g_vm_lock);
-    pthread_mutex_lock(&g_heap_lock);
-    for (HeapHdr *h = g_heap_head; h && n < max_pairs; h = h->next) {
-        if (h->size >= 64) {
-            u64 lo = (u64)(uintptr_t)(h + 1);
-            out_pairs[n * 2] = lo;
-            out_pairs[n * 2 + 1] = lo + h->size;
-            n++;
-        }
-    }
-    pthread_mutex_unlock(&g_heap_lock);
-    return n;
+    return w;
 }
 
 static int vm_comm_covers_locked(u64 lo, u64 hi)
@@ -3876,22 +3532,247 @@ static int vm_comm_covers_locked(u64 lo, u64 hi)
     return 1;
 }
 
-static pthread_mutex_t g_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_probe_pipe[2] = {-1, -1};
-
-EXPORT(int) vine_read_safe(u64 addr, void *dst, u64 size)
+static size_t read_proc_maps_spans(vine_span *out, size_t max_spans)
 {
-    if (!addr || !dst || !size || addr + size < addr)
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f)
+        return 0;
+    char line[512];
+    size_t n = 0;
+    while (fgets(line, sizeof line, f) && n < max_spans) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[16] = {0};
+        char path[256] = {0};
+        int fields = sscanf(line, "%llx-%llx %15s %*s %*s %*s %255s",
+                            &lo, &hi, perms, path);
+        if (fields < 3 || !strchr(perms, 'r'))
+            continue;
+        if (fields >= 4 &&
+            (strcmp(path, "[vvar]") == 0 ||
+             strcmp(path, "[vvar_vclock]") == 0 ||
+             strcmp(path, "[vdso]") == 0 ||
+             strcmp(path, "[vsyscall]") == 0))
+            continue;
+        if (hi > lo) {
+            out[n].lo = (u64)lo;
+            out[n].hi = (u64)hi;
+            n++;
+        }
+    }
+    fclose(f);
+    return merge_spans(out, n);
+}
+
+static int spans_cover(const vine_span *spans, size_t n, u64 addr, u64 size)
+{
+    u64 end = addr + size;
+    u64 cur = addr;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (spans[mid].lo <= cur)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return 0;
+    size_t idx = lo - 1;
+    while (cur < end) {
+        if (idx >= n || spans[idx].lo > cur || spans[idx].hi <= cur)
+            return 0;
+        cur = spans[idx].hi;
+        idx++;
+    }
+    return 1;
+}
+
+const char *vine_plat_host_name(void)
+{
+    return "linux-native";
+}
+
+uint64_t vine_now_ms(void)
+{
+    return now_ms();
+}
+
+double vine_wall_time(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+void vine_sleep_ms(uint32_t ms)
+{
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    nanosleep(&req, NULL);
+}
+
+int vine_plat_init_core_tramp(void)
+{
+    if (__atomic_load_n(&g_core_tramp, __ATOMIC_ACQUIRE))
+        return VINE_OK;
+
+    static const u8 k_tramp[13] = {
+        0x48, 0x8B, 0x44, 0x24, 0x30, /* mov rax, [rsp + 0x30] */
+        0x4C, 0x8B, 0x5C, 0x24, 0x38, /* mov r11, [rsp + 0x38] */
+        0x41, 0xFF, 0xE3              /* jmp r11               */
+    };
+
+    void *p = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        vine_set_error("mmap for core trampoline failed: %s", strerror(errno));
+        return VINE_ERR_NOMEM;
+    }
+    memcpy(p, k_tramp, sizeof k_tramp);
+    if (mprotect(p, 0x1000, PROT_READ | PROT_EXEC) != 0) {
+        munmap(p, 0x1000);
+        vine_set_error("mprotect(RX) for core trampoline failed: %s", strerror(errno));
+        return VINE_ERR_CDM;
+    }
+    u8 *expected = NULL;
+    if (!__atomic_compare_exchange_n(&g_core_tramp, &expected, (u8 *)p, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        munmap(p, 0x1000);
+    }
+    return VINE_OK;
+}
+
+void vine_plat_call_core(uint64_t entry,
+                         uint64_t a1, uint64_t a2, uint64_t a3,
+                         uint64_t a4, uint64_t a5, uint64_t tbl)
+{
+    typedef void (MSA *core_tramp_fn)(u64, u64, u64, u64, u64, u64, u64);
+    ((core_tramp_fn)(uintptr_t)g_core_tramp)(a1, a2, a3, a4, a5, tbl, entry);
+}
+
+int vine_plat_load_dll(const char *path, uint64_t *out_base)
+{
+    if (!path || !*path || !out_base) {
+        vine_set_error("invalid dll path");
+        return VINE_ERR_INVALID;
+    }
+    pthread_mutex_lock(&g_init_lock);
+    if (g_base) {
+        *out_base = (uint64_t)(uintptr_t)g_base;
+        pthread_mutex_unlock(&g_init_lock);
+        return VINE_OK;
+    }
+
+    g_verbose = getenv("VINE_DEBUG") != NULL;
+    g_trace = getenv("VINE_TRACE") != NULL;
+    g_cs_log = getenv("VINE_CS") != NULL;
+    g_nt_log = getenv("VINE_NT") != NULL;
+    g_cached_pid = (u32)getpid();
+    g_main_tid = (u32)syscall(SYS_gettid);
+    t_cached_tid = g_main_tid;
+
+    g_thunks = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_thunks == MAP_FAILED) {
+        g_thunks = NULL;
+        pthread_mutex_unlock(&g_init_lock);
+        vine_set_error("thunk page mmap failed");
+        return VINE_ERR_NOMEM;
+    }
+    if (g_trace) {
+        g_tthunks = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (g_tthunks == MAP_FAILED)
+            g_tthunks = NULL;
+    }
+    if (vine_plat_init_core_tramp() != VINE_OK) {
+        pthread_mutex_unlock(&g_init_lock);
+        return VINE_ERR_NOMEM;
+    }
+    if (!g_teb_key_ready && pthread_key_create(&g_teb_key, NULL) == 0)
+        g_teb_key_ready = 1;
+    pthread_mutex_init(&g_once.lock, NULL);
+
+    if (!map_image(path)) {
+        pthread_mutex_unlock(&g_init_lock);
+        vine_set_error("failed to map PE image: %s", path);
+        return VINE_ERR_LOAD;
+    }
+    bind_imports();
+    setup_teb();
+    if (getenv("VINE_NATIVE_FAULT") != NULL)
+        install_fault_handler();
+    run_tls_callbacks();
+    run_dllmain();
+
+    *out_base = (uint64_t)(uintptr_t)g_base;
+    pthread_mutex_unlock(&g_init_lock);
+    return VINE_OK;
+}
+
+void *vine_plat_symbol(uint64_t base, const char *name)
+{
+    (void)base;
+    if (!g_base || !name)
+        return NULL;
+    u32 rva = export_rva(name);
+    return rva ? (void *)(g_base + rva) : NULL;
+}
+
+int vine_plat_protect_rw(uint64_t addr, size_t size)
+{
+    if (!addr || !size)
+        return 0;
+    u64 page = addr & ~0xfffULL;
+    u64 end = (addr + size + 0xfffULL) & ~0xfffULL;
+    return mprotect((void *)(uintptr_t)page, (size_t)(end - page),
+                    PROT_READ | PROT_WRITE) == 0 ? 1 : 0;
+}
+
+int vine_plat_readable(uint64_t addr, size_t size)
+{
+    if (addr < 0x10000ULL || size == 0 || addr + size < addr)
+        return 0;
+    if (g_base && g_img_size &&
+        addr >= (u64)(uintptr_t)g_base &&
+        addr + size <= (u64)(uintptr_t)g_base + g_img_size)
+        return 1;
+
+    pthread_mutex_lock(&g_vm_lock);
+    int ok = vm_comm_covers_locked(addr, addr + size);
+    pthread_mutex_unlock(&g_vm_lock);
+    if (ok)
+        return 1;
+
+    pthread_mutex_lock(&g_heap_lock);
+    for (HeapHdr *h = g_heap_head; h; h = h->next) {
+        u64 lo = (u64)(uintptr_t)(h + 1);
+        if (addr >= lo && addr + size <= lo + h->size) {
+            pthread_mutex_unlock(&g_heap_lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_heap_lock);
+
+    vine_span maps[2048];
+    size_t n = read_proc_maps_spans(maps, 2048);
+    return spans_cover(maps, n, addr, size);
+}
+
+int vine_plat_read_safe(uint64_t addr, void *dst, size_t size)
+{
+    if (addr < 0x10000ULL || !dst || size == 0 || addr + size < addr)
         return 0;
     if (g_base && g_img_size &&
         addr >= (u64)(uintptr_t)g_base &&
         addr + size <= (u64)(uintptr_t)g_base + g_img_size) {
-        memcpy(dst, (const void *)(uintptr_t)addr, (size_t)size);
+        memcpy(dst, (const void *)(uintptr_t)addr, size);
         return 1;
     }
     pthread_mutex_lock(&g_vm_lock);
     if (vm_comm_covers_locked(addr, addr + size)) {
-        memcpy(dst, (const void *)(uintptr_t)addr, (size_t)size);
+        memcpy(dst, (const void *)(uintptr_t)addr, size);
         pthread_mutex_unlock(&g_vm_lock);
         return 1;
     }
@@ -3900,7 +3781,7 @@ EXPORT(int) vine_read_safe(u64 addr, void *dst, u64 size)
     for (HeapHdr *h = g_heap_head; h; h = h->next) {
         u64 lo = (u64)(uintptr_t)(h + 1);
         if (addr >= lo && addr + size <= lo + h->size) {
-            memcpy(dst, (const void *)(uintptr_t)addr, (size_t)size);
+            memcpy(dst, (const void *)(uintptr_t)addr, size);
             pthread_mutex_unlock(&g_heap_lock);
             return 1;
         }
@@ -3918,10 +3799,10 @@ EXPORT(int) vine_read_safe(u64 addr, void *dst, u64 size)
         fcntl(g_probe_pipe[0], F_SETFL, O_NONBLOCK);
         fcntl(g_probe_pipe[1], F_SETFL, O_NONBLOCK);
     }
-    u64 off = 0;
+    size_t off = 0;
     int ok = 1;
     while (off < size) {
-        size_t chunk = (size - off) > 4096 ? 4096 : (size_t)(size - off);
+        size_t chunk = (size - off) > 4096 ? 4096 : (size - off);
         ssize_t w;
         do {
             w = write(g_probe_pipe[1], (const u8 *)(uintptr_t)(addr + off), chunk);
@@ -3944,148 +3825,43 @@ EXPORT(int) vine_read_safe(u64 addr, void *dst, u64 size)
         }
         if (!ok)
             break;
-        off += (u64)w;
+        off += (size_t)w;
     }
     pthread_mutex_unlock(&g_pipe_lock);
     return ok;
 }
 
-EXPORT(int) vine_protect_rw(u64 addr, u64 size)
+size_t vine_plat_regions(int pass, vine_span *out, size_t max_spans)
 {
-    if (!addr || !size)
+    if (!out || max_spans == 0)
         return 0;
-    u64 page = addr & ~0xfffull;
-    u64 end = (addr + size + 0xfffull) & ~0xfffull;
-    return mprotect((void *)(uintptr_t)page, (size_t)(end - page),
-                    PROT_READ | PROT_WRITE) == 0 ? 1 : 0;
-}
 
-EXPORT(u64) vine_alloc_exec(const void *code, u64 len)
-{
-    size_t sz = (size_t)((len + 0xfff) & ~0xfffull);
-    if (!sz)
-        sz = 0x1000;
-    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED)
-        return 0;
-    if (code && len)
-        memcpy(p, code, (size_t)len);
-    return (u64)(uintptr_t)p;
-}
-
-#ifndef VINE_SHARED
-
-static void pump(double seconds)
-{
-    u64 end = now_ms() + (u64)(seconds * 1000);
-    while (now_ms() < end) {
-        if (g_host.initialized)
-            return;
-        u64 t = now_ms();
-        for (int i = 0; i < g_host.ntimers;) {
-            if (g_host.timers[i].due <= t) {
-                void *ctx = g_host.timers[i].ctx;
-                g_host.timers[i] = g_host.timers[--g_host.ntimers];
-                if (g_cdm)
-                    ((void (MSA *)(void *, void *))g_cdm_vtbl[8])(g_cdm, ctx);
-            } else {
-                i++;
+    if (pass == 0) {
+        size_t n = 0;
+        pthread_mutex_lock(&g_vm_lock);
+        for (int i = 0; i < g_ncomm && n < max_spans; i++) {
+            if (g_comm[i].hi > g_comm[i].lo) {
+                out[n].lo = g_comm[i].lo;
+                out[n].hi = g_comm[i].hi;
+                n++;
             }
         }
-        usleep(4000);
+        pthread_mutex_unlock(&g_vm_lock);
+
+        pthread_mutex_lock(&g_heap_lock);
+        for (HeapHdr *h = g_heap_head; h && n < max_spans; h = h->next) {
+            if (h->size >= 64) {
+                u64 lo = (u64)(uintptr_t)(h + 1);
+                out[n].lo = lo;
+                out[n].hi = lo + h->size;
+                n++;
+            }
+        }
+        pthread_mutex_unlock(&g_heap_lock);
+        return merge_spans(out, n);
     }
+
+    return read_proc_maps_spans(out, max_spans);
 }
 
-/* ----------------------------------------------------------------- main */
-
-int main(int argc, char **argv)
-{
-    setvbuf(stdout, NULL, _IONBF, 0);
-    setvbuf(stderr, NULL, _IONBF, 0);
-    const char *dll = argc > 1 ? argv[1] : "vendor/widevinecdm.dll";
-
-    struct rlimit rl;
-    if (!getrlimit(RLIMIT_AS, &rl))
-        printf("[native] rlimit_as %llu / %llu\n",
-               (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max);
-
-    if (!vine_init_runtime(dll, 1))
-        return 1;
-    printf("[native] host %p host_vtbl %p buf_vtbl %p thunks %p/%p\n", (void *)&g_host,
-           (void *)g_host_vtbl, (void *)g_buf_vtbl, (void *)g_thunks, (void *)g_tthunks);
-
-    u32 rva = export_rva("GetCdmVersion");
-    if (rva) {
-        const char *(MSA * getver)(void) = (void *)(g_base + rva);
-        printf("[cdm] version %s\n", getver());
-    }
-
-    rva = export_rva("InitializeCdmModule_4");
-    if (rva) {
-        void (MSA * initmod)(void) = (void *)(g_base + rva);
-        initmod();
-        printf("[cdm] module initialized\n");
-    }
-
-    rva = export_rva("CreateCdmInstance");
-    if (!rva) {
-        fprintf(stderr, "[native] CreateCdmInstance missing\n");
-        return 1;
-    }
-    void *(MSA * create)(int, const char *, u32, void *, void *) = (void *)(g_base + rva);
-    const char *keys = "com.widevine.alpha";
-    g_cdm = create(10, keys, (u32)strlen(keys), (void *)get_host, NULL);
-    printf("[cdm] instance %p\n", g_cdm);
-    if (!g_cdm)
-        return 1;
-
-    g_cdm_vtbl = *(void ***)g_cdm;
-    ((void (MSA *)(void *, int, int, int))g_cdm_vtbl[0])(g_cdm, 1, 0, 0);
-    pump(3.0);
-    printf("[cdm] initialized %d\n", g_host.initialized);
-
-    if (g_host.initialized > 0) {
-        /* Standard Widevine CENC PSSH box for KID 302f80dd411e4886bca5bb1f8018a024 */
-        static const u8 pssh[] = {
-            0x00, 0x00, 0x00, 0x34, 'p', 's', 's', 'h',
-            0x00, 0x00, 0x00, 0x00,
-            0xed, 0xef, 0x8b, 0xa9, 0x79, 0xd6, 0x4a, 0xce,
-            0xa3, 0xc8, 0x27, 0xdc, 0xd5, 0x1d, 0x21, 0xed,
-            0x00, 0x00, 0x00, 0x14,
-            0x08, 0x01, 0x12, 0x10,
-            0x30, 0x2f, 0x80, 0xdd, 0x41, 0x1e, 0x48, 0x86,
-            0xbc, 0xa5, 0xbb, 0x1f, 0x80, 0x18, 0xa0, 0x24
-        };
-        ((void (MSA *)(void *, u32, u32, u32, const void *, u32))g_cdm_vtbl[3])(
-            g_cdm, 1, 0, 0, pssh, (u32)sizeof pssh);
-        u64 end = now_ms() + 5000;
-        while (!g_challenge && now_ms() < end) {
-            u64 t = now_ms();
-            for (int i = 0; i < g_host.ntimers;) {
-                if (g_host.timers[i].due <= t) {
-                    void *ctx = g_host.timers[i].ctx;
-                    g_host.timers[i] = g_host.timers[--g_host.ntimers];
-                    ((void (MSA *)(void *, void *))g_cdm_vtbl[8])(g_cdm, ctx);
-                } else {
-                    i++;
-                }
-            }
-            usleep(4000);
-        }
-        if (g_challenge) {
-            FILE *f = fopen("out/native-message.bin", "wb");
-            if (f) {
-                fwrite(g_challenge, 1, g_challenge_len, f);
-                fclose(f);
-            }
-            printf("[cdm] message %u bytes\n", g_challenge_len);
-        }
-    }
-
-    ((void (MSA *)(void *))g_cdm_vtbl[19])(g_cdm);
-    printf("[native] done\n");
-    return 0;
-}
-
-#endif /* VINE_SHARED */
+#endif /* !defined(_WIN32) */
