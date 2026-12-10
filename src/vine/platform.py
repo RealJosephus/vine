@@ -1,25 +1,34 @@
-"""The only OS-dependent layer: the Win32 calls everything else sits on.
+"""The only OS-dependent layer: the Win32 or Linux-native calls everything sits on.
 
-Everything above this file is plain Python.  This module needs a Windows x64
-process, which means either Windows itself or Wine running a Windows CPython;
-`available()` answers that question and `require()` gives the reason when not.
+Everything above this file is plain Python.  This module supports:
+  - 64-bit Windows (native Windows or Wine running Windows CPython)
+  - 64-bit Linux x86_64 via `libvine_native.so` (direct PE mapping, no Wine)
 
-    load_library(path)         -> handle          LoadLibraryW
-    symbol(handle, name)       -> address | None  GetProcAddress
-    regions()                  -> (base, size, readable)   VirtualQuery
+    load_library(path)         -> handle          LoadLibraryW / vine_load
+    symbol(handle, name)       -> address | None  GetProcAddress / vine_symbol
+    regions()                  -> (base, size, readable)
     readable(addr, size)       -> bool
-    protect_rw(addr, size)     -> bool            VirtualProtect
-    alloc_exec(code)           -> address         VirtualAlloc + write
+    protect_rw(addr, size)     -> bool
+    alloc_exec(code)           -> address
     read/qword/memmove
 """
 from __future__ import annotations
 
+import bisect
 import ctypes
 import os
+import platform as pyplat
+import shutil
 import struct
-from ctypes import POINTER, Structure, byref, c_int, c_size_t, c_uint32, c_void_p
+import subprocess
+import sys
+import tempfile
+from ctypes import (POINTER, Structure, byref, c_char_p, c_int, c_size_t,
+                    c_uint32, c_uint64, c_void_p)
 
 IS_WINDOWS = os.name == "nt"
+IS_LINUX_X64 = (sys.platform == "linux"
+                and pyplat.machine().lower() in ("x86_64", "amd64"))
 
 MEM_COMMIT, MEM_RESERVE = 0x1000, 0x2000
 PAGE_NOACCESS, PAGE_GUARD = 0x01, 0x100
@@ -28,6 +37,9 @@ RW, RWX = 0x04, 0x40
 
 _k = None
 _MBI = None
+_nat = None
+_nat_err = ""
+_maps_cache: list[tuple[int, int]] = []
 
 
 class _MemoryInfo(Structure):
@@ -38,13 +50,104 @@ class _MemoryInfo(Structure):
                 ("Type", c_uint32), ("_pad2", c_uint32)]
 
 
+class VineHostCallbacks(Structure):
+    _fields_ = [
+        ("on_set_timer", c_void_p),
+        ("on_initialized", c_void_p),
+        ("on_new_session", c_void_p),
+        ("on_reject", c_void_p),
+        ("on_message", c_void_p),
+        ("on_keys", c_void_p),
+        ("on_platform", c_void_p),
+        ("on_query_op", c_void_p),
+        ("on_storage", c_void_p),
+        ("on_get_host", c_void_p),
+    ]
+
+
+def _find_or_build_native() -> str | None:
+    global _nat_err
+    env = os.environ.get("VINE_NATIVE_LIB")
+    if env and os.path.isfile(env):
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.dirname(os.path.dirname(here))
+    candidates = [
+        os.path.join(repo, "native", "libvine_native.so"),
+        os.path.join(here, "libvine_native.so"),
+        os.path.abspath("libvine_native.so"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    src = os.path.join(repo, "native", "vine.c")
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if os.path.isfile(src) and cc:
+        out = os.path.join(repo, "native", "libvine_native.so")
+        try:
+            with open(out + ".tmp", "wb"):
+                pass
+            os.unlink(out + ".tmp")
+        except OSError:
+            out = os.path.join(tempfile.gettempdir(), "libvine_native.so")
+        cmd = [cc, "-O2", "-g", "-shared", "-fPIC", "-DVINE_SHARED",
+               "-o", out, src, "-lpthread"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 and os.path.isfile(out):
+            return out
+        _nat_err = "failed to build libvine_native.so: %s" % (res.stderr.strip()[:200],)
+        return None
+    _nat_err = "libvine_native.so not found (build native/vine.c with -shared -fPIC -DVINE_SHARED)"
+    return None
+
+
+def _native():
+    global _nat, _nat_err
+    if _nat is not None:
+        return _nat
+    if not IS_LINUX_X64:
+        return None
+    path = _find_or_build_native()
+    if not path:
+        return None
+    try:
+        lib = ctypes.CDLL(path)
+    except OSError as exc:
+        _nat_err = "cannot load %s: %s" % (path, exc)
+        return None
+    lib.vine_load.argtypes = [c_char_p]
+    lib.vine_load.restype = c_uint64
+    lib.vine_symbol.argtypes = [c_uint64, c_char_p]
+    lib.vine_symbol.restype = c_uint64
+    lib.vine_set_host_callbacks.argtypes = [POINTER(VineHostCallbacks)]
+    lib.vine_set_host_callbacks.restype = c_uint64
+    lib.vine_call_ms.argtypes = [c_uint64] * 8
+    lib.vine_call_ms.restype = c_uint64
+    lib.vine_call_core.argtypes = [c_uint64] * 7
+    lib.vine_call_core.restype = None
+    lib.vine_protect_rw.argtypes = [c_uint64, c_uint64]
+    lib.vine_protect_rw.restype = c_int
+    lib.vine_alloc_exec.argtypes = [c_void_p, c_uint64]
+    lib.vine_alloc_exec.restype = c_uint64
+    _nat = lib
+    return _nat
+
+
+def is_native_linux() -> bool:
+    return (not IS_WINDOWS) and IS_LINUX_X64 and (_native() is not None)
+
+
 def available() -> tuple[bool, str]:
-    if not IS_WINDOWS:
-        return False, ("this host drives a Windows x64 PE; run it under Windows, "
-                       "or under Wine with a Windows CPython (see docs in cli --help)")
-    if struct.calcsize("P") != 8:
-        return False, "64-bit Windows CPython is required (a 32-bit host cannot load the CDM)"
-    return True, ""
+    if IS_WINDOWS:
+        if struct.calcsize("P") != 8:
+            return False, "64-bit Windows CPython is required (a 32-bit host cannot load the CDM)"
+        return True, ""
+    if IS_LINUX_X64:
+        if _native() is not None:
+            return True, ""
+        return False, _nat_err or "Linux native loader unavailable"
+    return False, ("this host drives a Windows x64 PE; run it under Windows, "
+                   "Linux x86_64 native, or Wine with Windows CPython")
 
 
 def require() -> None:
@@ -75,6 +178,11 @@ def _kernel():
 
 def load_library(path: str) -> int:
     require()
+    if is_native_linux():
+        handle = int(_native().vine_load(os.path.abspath(path).encode()))
+        if not handle:
+            raise OSError("vine_load failed for %s" % path)
+        return handle
     handle = _kernel().LoadLibraryW(os.path.abspath(path))
     if not handle:
         raise OSError("LoadLibraryW failed for %s (error %d)"
@@ -83,11 +191,70 @@ def load_library(path: str) -> int:
 
 
 def symbol(handle: int, name: str) -> int | None:
+    if is_native_linux():
+        return int(_native().vine_symbol(handle, name.encode())) or None
     return _kernel().GetProcAddress(c_void_p(handle), name.encode()) or None
 
 
+def set_host_callbacks(cbs: VineHostCallbacks) -> int:
+    return int(_native().vine_set_host_callbacks(byref(cbs)))
+
+
+def call_ms(fn: int, *args: int) -> int:
+    padded = [int(a or 0) for a in args] + [0] * (7 - len(args))
+    return int(_native().vine_call_ms(int(fn), *padded[:7]))
+
+
+def call_core(entry: int, a1: int, a2: int, a3: int, a4: int, a5: int, tbl: int) -> None:
+    _native().vine_call_core(int(entry), int(a1), int(a2), int(a3), int(a4), int(a5), int(tbl))
+
+
+def _parse_proc_maps() -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    with open("/proc/self/maps", "r", encoding="ascii", errors="replace") as fh:
+        for line in fh:
+            parts = line.split(None, 5)
+            if len(parts) < 2 or "r" not in parts[1]:
+                continue
+            path = parts[5].strip() if len(parts) >= 6 else ""
+            if path in ("[vvar]", "[vvar_vclock]", "[vdso]", "[vsyscall]"):
+                continue
+            lo_s, hi_s = parts[0].split("-", 1)
+            lo, hi = int(lo_s, 16), int(hi_s, 16)
+            if hi > lo:
+                spans.append((lo, hi))
+    return spans
+
+
+def _spans_cover(spans: list[tuple[int, int]], addr: int, size: int) -> bool:
+    end = addr + size
+    cur = addr
+    idx = bisect.bisect_right(spans, (cur, 1 << 64)) - 1
+    while cur < end:
+        if idx < 0 or idx >= len(spans):
+            return False
+        lo, hi = spans[idx]
+        if lo > cur or hi <= cur:
+            return False
+        cur = hi
+        idx += 1
+    return True
+
+
 def regions():
-    global _MBI
+    global _MBI, _maps_cache
+    if is_native_linux():
+        _maps_cache = _parse_proc_maps()
+        chunk = 16 * 1024 * 1024
+        for lo, hi in _maps_cache:
+            cur = lo
+            while cur < hi:
+                nxt = min(cur + chunk, hi)
+                yield cur, nxt - cur, True
+                if nxt >= hi:
+                    break
+                cur = nxt - 32
+        return
     if _MBI is None:
         _MBI = _MemoryInfo()
     k, mbi = _kernel(), _MBI
@@ -107,8 +274,16 @@ def regions():
 
 def readable(addr: int, size: int) -> bool:
     """True when every page of [addr, addr+size) is committed and readable."""
+    global _maps_cache
     if not addr or addr < 0x10000 or size <= 0:
         return False
+    if is_native_linux():
+        if not _maps_cache:
+            _maps_cache = _parse_proc_maps()
+        if _spans_cover(_maps_cache, addr, size):
+            return True
+        _maps_cache = _parse_proc_maps()
+        return _spans_cover(_maps_cache, addr, size)
     k, mbi = _kernel(), _MemoryInfo()
     end, cur = addr + size, addr
     while cur < end:
@@ -138,11 +313,19 @@ def memmove(addr: int, data: bytes) -> None:
 
 
 def protect_rw(addr: int, size: int) -> bool:
+    if is_native_linux():
+        return bool(_native().vine_protect_rw(addr, size))
     old = c_uint32(0)
     return bool(_kernel().VirtualProtect(c_void_p(addr), size, RW, byref(old)))
 
 
 def alloc_exec(code: bytes) -> int:
+    if is_native_linux():
+        buf = ctypes.create_string_buffer(code, len(code))
+        page = int(_native().vine_alloc_exec(ctypes.addressof(buf), len(code)))
+        if not page:
+            raise RuntimeError("vine_alloc_exec failed")
+        return page
     page = _kernel().VirtualAlloc(None, 0x1000, MEM_COMMIT | MEM_RESERVE, RWX)
     if not page:
         raise RuntimeError("VirtualAlloc(RWX) failed")
@@ -152,6 +335,8 @@ def alloc_exec(code: bytes) -> int:
 
 def host_note() -> str:
     """A one-line description of what is carrying the DLL, for logs."""
+    if is_native_linux():
+        return "linux-native"
     if not IS_WINDOWS:
         return "non-Windows host (unusable)"
     wine = bool(os.environ.get("WINEPREFIX")) or "wine" in \

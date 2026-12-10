@@ -45,8 +45,46 @@ class Host:
         self.initialized: bool | None = None
         self.rejected: dict | None = None
         self._seq = 0
-        self._build_buffers()
-        self._build_vtable()
+        self.get_host_function_addr = 0
+        if plat.is_native_linux():
+            self._build_native_callbacks()
+        else:
+            self._build_buffers()
+            self._build_vtable()
+
+    def _build_native_callbacks(self) -> None:
+        self._native_cbs = [
+            CFUNCTYPE(None, c_int64, c_void_p)(
+                lambda delay_ms, ctx: self._on_set_timer(None, delay_ms, ctx)),
+            CFUNCTYPE(None, c_int)(
+                lambda ok: self._on_initialized(None, ok)),
+            CFUNCTYPE(None, c_uint32, c_void_p, c_uint32)(
+                lambda promise, sid, size: self._on_new_session(None, promise, sid, size)),
+            CFUNCTYPE(None, c_uint32, c_uint32, c_uint32, c_void_p, c_uint32)(
+                lambda promise, exc, code, msg, size: self._on_reject(
+                    None, promise, exc, code, msg, size)),
+            CFUNCTYPE(None, c_void_p, c_uint32, c_uint32, c_void_p, c_uint32)(
+                lambda sid, sid_n, mtype, msg, msg_n: self._on_message(
+                    None, sid, sid_n, mtype, msg, msg_n)),
+            CFUNCTYPE(None, c_void_p, c_uint32, c_int, c_void_p, c_uint32)(
+                lambda sid, sid_n, has_new, keys, count: self._on_keys(
+                    None, sid, sid_n, has_new, keys, count)),
+            CFUNCTYPE(None, c_void_p, c_uint32, c_void_p, c_uint32)(
+                lambda svc, sn, ch, cn: self._on_platform(None, svc, sn, ch, cn)),
+            CFUNCTYPE(None)(
+                lambda: self._on_query_op(None)),
+            CFUNCTYPE(None, c_uint32)(
+                lambda version: self._on_storage(None, version)),
+            CFUNCTYPE(None, c_int)(
+                lambda version: self.log("[host] GetCdmHost(version=%d)" % int(version))),
+        ]
+        self._native_struct = plat.VineHostCallbacks(
+            *[cast(cb, c_void_p).value for cb in self._native_cbs])
+        self.bind()
+
+    def bind(self) -> None:
+        if plat.is_native_linux():
+            self.get_host_function_addr = plat.set_host_callbacks(self._native_struct)
 
     # ------------------------------------------------------------- buffers
     def _build_buffers(self) -> None:

@@ -2,12 +2,20 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      target:
+        description: which platform to run
+        type: choice
+        default: all
+        options: [all, windows, wine, macos, native]
 
 jobs:
   windows:
     name: windows (${{ matrix.os }})
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -45,12 +53,15 @@ jobs:
           path: out/ci
 
   wine:
-    name: wine (devel, amd64)
+    name: wine (${{ matrix.flavour }}, amd64)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'wine'
     runs-on: ubuntu-latest
-    env:
-      WINEARCH: win64
-      WINEDEBUG: "-all"
-      WINEDLLOVERRIDES: "mscoree,mshtml="
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavour: devel
+          - flavour: staging
     steps:
       - uses: actions/checkout@v4
       - name: Install Wine
@@ -62,12 +73,12 @@ jobs:
           sudo curl -sSL -o /etc/apt/sources.list.d/winehq.sources \
             "https://dl.winehq.org/wine-builds/ubuntu/dists/${UBUNTU_CODENAME}/winehq-${UBUNTU_CODENAME}.sources"
           sudo apt-get update
-          sudo apt-get install -y wine-devel-amd64
-          ls /opt/wine-devel/bin
-          echo /opt/wine-devel/bin >> "$GITHUB_PATH"
-      - name: Windows Python
-        run: |
+          sudo apt-get install -y --install-recommends winehq-${{ matrix.flavour }}
           wine --version
+      - name: Windows Python
+        env:
+          WINEDEBUG: "-all"
+        run: |
           curl -sSL -o python.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
           mkdir -p py
           unzip -q python.zip -d py
@@ -77,10 +88,14 @@ jobs:
           wine py/python.exe -m pip install --quiet pytest
           cp -r src/vine py/
       - name: Session against the CDM
+        env:
+          WINEDEBUG: "-all"
         run: |
           setarch $(uname -m) -R wine py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
           test -s junit.xml
       - name: Session from the command line
+        env:
+          WINEDEBUG: "-all"
         run: |
           setarch $(uname -m) -R wine py/python.exe -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
           test -s out/ci/keys.txt
@@ -90,34 +105,49 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-wine
+          name: junit-wine-${{ matrix.flavour }}
           path: junit.xml
       - name: Upload run
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-wine
+          name: run-wine-${{ matrix.flavour }}
           path: out/ci
 
   macos:
-    name: macos (wine devel)
-    runs-on: macos-latest
+    name: macos (${{ matrix.os }})
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
+    runs-on: ${{ matrix.os }}
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26-intel
+          - os: macos-26
     env:
       WINEDEBUG: "-all"
       WINEDLLOVERRIDES: "mscoree,mshtml="
       WINEPREFIX: ${{ github.workspace }}/.wine
     steps:
       - uses: actions/checkout@v4
+      - name: Rosetta
+        if: runner.arch == 'ARM64'
+        run: sudo softwareupdate --install-rosetta --agree-to-license
       - name: Install Wine
         run: |
-          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
           curl -sSL -o /tmp/wine.tar.xz \
             "https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.23/wine-devel-11.23-macos-x64.tar.xz"
           mkdir -p wine
           tar -xf /tmp/wine.tar.xz -C wine
-          WINE=$(find "$PWD/wine" -type f -name wine -perm -111 | head -1)
+          xattr -cr wine 2>/dev/null || true
+          WINE=$(find "$PWD/wine" -path "*/bin/wine" -type f -perm -111 | head -1)
+          if [ -z "$WINE" ]; then
+            find "$PWD/wine" -maxdepth 5 -ls
+            exit 1
+          fi
           echo "WINE=$WINE" >> "$GITHUB_ENV"
+          echo "$(dirname "$WINE")" >> "$GITHUB_PATH"
           "$WINE" --version
       - name: Windows Python
         run: |
@@ -126,16 +156,23 @@ jobs:
           unzip -q python.zip -d py
           printf 'python311.zip\n.\nLib\\site-packages\nimport site\n' > py/python311._pth
           curl -sSL -o get-pip.py https://bootstrap.pypa.io/get-pip.py
-          "$WINE" py/python.exe get-pip.py
-          "$WINE" py/python.exe -m pip install --quiet pytest
+          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe get-pip.py
+          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe -m pip install --quiet pytest
           cp -r src/vine py/
       - name: Session against the CDM
         run: |
-          "$WINE" py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
+          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
           test -s junit.xml
+      - name: Diagnose macOS failure
+        if: failure()
+        env:
+          WINEDEBUG: "err+all,+seh"
+        run: |
+          perl -e 'alarm 60; exec @ARGV' -- "$WINE" py/python.exe -m vine info --dll vendor/widevinecdm.dll 2>&1 | tail -80 || true
+          perl -e 'alarm 60; exec @ARGV' -- "$WINE" py/python.exe -m vine challenge --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/diag 2>&1 | tail -120 || true
       - name: Session from the command line
         run: |
-          "$WINE" py/python.exe -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
           test -s out/ci/keys.txt
       - name: Show the key
         run: cat out/ci/keys.txt
@@ -143,11 +180,57 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-macos
+          name: junit-macos-${{ matrix.os }}
           path: junit.xml
       - name: Upload run
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-macos
+          name: run-macos-${{ matrix.os }}
           path: out/ci
+
+  native:
+    name: native (linux x64, no wine)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'native'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build native loader
+        run: |
+          gcc -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
+          gcc -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
+      - name: Standalone challenge check
+        run: |
+          mkdir -p out
+          timeout 120 ./vine-native vendor/widevinecdm.dll
+          test -s out/native-message.bin
+      - name: Install Python package
+        run: python -m pip install -e ".[test]"
+      - name: Full test suite (unit + live CDM)
+        run: |
+          timeout 180 python -m pytest -v -s --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line
+        run: |
+          timeout 180 python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          test -s out/ci/keys.txt
+      - name: Show the key
+        run: cat out/ci/keys.txt
+      - name: Trace NT syscalls
+        if: failure()
+        run: timeout 120 env VINE_NT=1 ./vine-native vendor/widevinecdm.dll 2>&1 | tail -120
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-native-linux-x64
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-native-linux-x64
+          path: out

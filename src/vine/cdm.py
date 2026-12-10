@@ -43,32 +43,52 @@ class Cdm:
         self.base = self.module                    # the DLL base == HMODULE
         get_version = plat.symbol(self.module, "GetCdmVersion")
         if get_version:
-            self.version = CFUNCTYPE(c_char_p)(get_version)().decode()
+            if plat.is_native_linux():
+                ptr = plat.call_ms(get_version)
+                self.version = c_char_p(ptr).value.decode() if ptr else ""
+            else:
+                self.version = CFUNCTYPE(c_char_p)(get_version)().decode()
         init_module = plat.symbol(self.module, "InitializeCdmModule_4")
         if init_module:
-            CFUNCTYPE(None)(init_module)()
+            if plat.is_native_linux():
+                plat.call_ms(init_module)
+            else:
+                CFUNCTYPE(None)(init_module)()
         return self
 
     def create_instance(self) -> "Cdm":
         create = plat.symbol(self.module, "CreateCdmInstance")
         if not create:
             raise RuntimeError("CreateCdmInstance export missing")
-        get_host = CFUNCTYPE(c_void_p, c_int, c_void_p)
-        fn = CFUNCTYPE(c_void_p, c_int, c_char_p, c_uint32, get_host, c_void_p)(create)
-        self.pointer = fn(10, b"com.widevine.alpha", 18,
-                          cast(self.host.get_host_function, get_host), None)
+        if plat.is_native_linux():
+            self.host.bind()
+            ks = create_string_buffer(b"com.widevine.alpha", 18)
+            self.pointer = plat.call_ms(
+                create, 10, addressof(ks), 18, self.host.get_host_function_addr, 0)
+        else:
+            get_host = CFUNCTYPE(c_void_p, c_int, c_void_p)
+            fn = CFUNCTYPE(c_void_p, c_int, c_char_p, c_uint32, get_host, c_void_p)(create)
+            self.pointer = fn(10, b"com.widevine.alpha", 18,
+                              cast(self.host.get_host_function, get_host), None)
         if not self.pointer:
             raise RuntimeError("CreateCdmInstance(10) returned NULL")
         return self
 
     # ------------------------------------------------------------- vtable
-    def slot(self, index: int, restype, *argtypes):
+    def _vtable_target(self, index: int) -> int:
         vtbl = cast(self.pointer, POINTER(c_void_p))[0]
-        target = cast(vtbl + index * 8, POINTER(c_void_p))[0]
+        return int(cast(vtbl + index * 8, POINTER(c_void_p))[0])
+
+    def slot(self, index: int, restype, *argtypes):
+        target = self._vtable_target(index)
+        if plat.is_native_linux():
+            return lambda *args: plat.call_ms(target, *args)
         return CFUNCTYPE(restype, c_void_p, *argtypes)(target)
 
     def call(self, index: int, *args):
         """Untyped call: every argument goes in as a pointer-sized word."""
+        if plat.is_native_linux():
+            return plat.call_ms(self._vtable_target(index), self.pointer, *args)
         types = [c_size_t if isinstance(a, int) and a < 0x1_0000_0000 and not isinstance(a, bool)
                  else c_void_p for a in args]
         return self.slot(index, None, *types)(self.pointer, *args)
@@ -131,6 +151,15 @@ class Cdm:
         argument stays where the calling convention already put it.
         """
         entry = self.base + self.profile["cores"][name]
+        order = self.profile["core_args"]
+        if plat.is_native_linux():
+            in_addr, iv_addr, _ = self.scratch()
+            plat.memmove(in_addr, payload)
+            plat.memmove(iv_addr, iv)
+            values = {"in": in_addr, "len": 16, "iv": iv_addr, "out": out_addr, "tbl": table}
+            args = [values[a] for a in order]
+            plat.call_core(entry, args[0], args[1], args[2], args[3], args[4], table)
+            return
         code = (b"\x48\xB8" + struct.pack("<Q", table) +
                 b"\x49\xBB" + struct.pack("<Q", entry) +
                 b"\x41\xFF\xE3")
@@ -139,7 +168,6 @@ class Cdm:
         else:
             plat.memmove(self._core_jump, code)
         values = {"in": payload, "len": 16, "iv": iv, "out": out_addr, "tbl": table}
-        order = self.profile["core_args"]
         types = [c_size_t if a == "len" else c_void_p for a in order]
         CFUNCTYPE(None, *types)(self._core_jump)(*[values[a] for a in order])
 
