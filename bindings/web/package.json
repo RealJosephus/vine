@@ -1,0 +1,13 @@
+{
+  "name": "vine-web",
+  "version": "2.0.0",
+  "description": "Browser (WebAssembly) binding for the vine Widevine runtime",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "src/"
+  ]
+}

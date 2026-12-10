@@ -10,12 +10,12 @@ on:
         description: which platform to run
         type: choice
         default: all
-        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64, wasm-bench]
+        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64, browser, extension, wasm-bench]
 
 jobs:
   wasm-build:
     name: build universal wasm runtime (blink.wasm + embedded CDM)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm' || inputs.target == 'macos'
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm' || inputs.target == 'macos' || inputs.target == 'browser' || inputs.target == 'extension'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +35,8 @@ jobs:
           path: |
             build/wasm/blink.js
             build/wasm/blink.wasm
+            build/wasm/blink-web.js
+            build/wasm/blink-web.wasm
             build/wasm/vine-x86_64-musl
 
   node-wasm:
@@ -119,6 +121,79 @@ jobs:
               echo "BENCH ${{ matrix.name }} round=$round variant=$v wall=$((end-start))s" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done
+  browser:
+    name: browser (${{ matrix.os }}, ${{ matrix.browser }}${{ matrix.channel && format(' / {0}', matrix.channel) || '' }})
+    needs: wasm-build
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'browser'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, browser: chromium }
+          - { os: ubuntu-latest, browser: firefox }
+          - { os: ubuntu-latest, browser: webkit }
+          - { os: ubuntu-24.04-arm, browser: chromium }
+          - { os: windows-latest, browser: chromium }
+          - { os: windows-latest, browser: chromium, channel: msedge }
+          - { os: windows-latest, browser: firefox }
+          - { os: macos-15, browser: chromium }
+          - { os: macos-15, browser: webkit }
+          - { os: macos-15, browser: firefox }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download universal Wasm runtime bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vine-wasm-runtime
+          path: build/wasm
+      - name: Install Playwright and browser
+        working-directory: tests/browser
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} ${{ matrix.channel || matrix.browser }}
+      - name: Browser E2E (cross-origin isolated page, blink-web.wasm, live CDM)
+        timeout-minutes: 30
+        working-directory: tests/browser
+        shell: bash
+        env:
+          BROWSER: ${{ matrix.browser }}
+          BROWSER_CHANNEL: ${{ matrix.channel }}
+        run: node run.mjs
+  extension:
+    name: extension (${{ matrix.os }}, chromium MV3)
+    needs: wasm-build
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'extension'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download universal Wasm runtime bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vine-wasm-runtime
+          path: build/wasm
+      - name: Install Playwright Chromium
+        working-directory: tests/browser
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
+      - name: MV3 extension E2E (extension page + offscreen document, live CDM)
+        timeout-minutes: 40
+        working-directory: tests/browser
+        shell: bash
+        run: node run-extension.mjs
   windows:
     name: windows (${{ matrix.os }}, py${{ matrix.python }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'

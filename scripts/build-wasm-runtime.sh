@@ -41,6 +41,15 @@ mkdir -p "$BLINK_DIR/o/wasm/blink"
         -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB \
         -sEXIT_RUNTIME=1 -sENVIRONMENT=node,worker \
         "$BLINK_DIR"/o/wasm/blink/*.o -o "$OUT_DIR/blink.js"
+    # Browser flavour: same objects, no NODERAWFS (guest binary + RPC dir live in MEMFS), ES module factory.
+    emcc $WASM_OPT -flto -DNDEBUG -pthread $WASM_SIMD -fwasm-exceptions -sSUPPORT_LONGJMP=wasm $WASM_CFLAGS $WASM_LDFLAGS \
+        -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=8 \
+        -sSTACK_SIZE=2MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB \
+        -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \
+        -sEXIT_RUNTIME=1 -sENVIRONMENT=web,worker \
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createBlink \
+        -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV \
+        "$BLINK_DIR"/o/wasm/blink/*.o -o "$OUT_DIR/blink-web.js"
 )
 
 if command -v docker >/dev/null 2>&1; then
@@ -60,4 +69,4 @@ else
     )
 fi
 
-ls -lh "$OUT_DIR/blink.js" "$OUT_DIR/blink.wasm" "$OUT_DIR/vine-x86_64-musl"
+ls -lh "$OUT_DIR/blink.js" "$OUT_DIR/blink.wasm" "$OUT_DIR/blink-web.js" "$OUT_DIR/blink-web.wasm" "$OUT_DIR/vine-x86_64-musl"

@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "vine e2e test extension",
+  "version": "1.0.0",
+  "description": "Runs the vine WebAssembly CDM inside extension pages (tab/popup page and MV3 offscreen document).",
+  "permissions": ["offscreen", "storage"],
+  "host_permissions": ["https://drm-widevine-licensing.axtest.net/*"],
+  "background": { "service_worker": "sw.js" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "cross_origin_embedder_policy": { "value": "require-corp" },
+  "cross_origin_opener_policy": { "value": "same-origin" }
+}
