@@ -6,7 +6,7 @@ import { Cdm, aes, detectBackends, license, vector } from "./index.mjs";
 function parseArgs(argv) {
   const opts = {
     cmd: "run",
-    dll: "vendor/widevinecdm.dll",
+    dll: null,
     backend: "auto",
     out: "out",
     blocks: 0,
@@ -44,7 +44,7 @@ async function main() {
   if (opts.cmd === "info") {
     const found = detectBackends(opts);
     console.log(`backends    : wasm=${found.wasm ? "yes" : "no"} native=${found.native ? "yes" : "no"}`);
-    const cdm = await Cdm.open(opts.dll, opts);
+    const cdm = opts.dll ? await Cdm.open(opts.dll, opts) : await Cdm.open(opts);
     try {
       console.log(`backend     : ${cdm.backend}`);
       console.log(`host        : ${cdm.host}`);
@@ -64,7 +64,7 @@ async function main() {
     const t0 = Date.now();
     const desc = vector.load(opts.vector);
     const sample = vector.sampleBytes(desc);
-    const cdm = await Cdm.open(opts.dll, opts);
+    const cdm = opts.dll ? await Cdm.open(opts.dll, opts) : await Cdm.open(opts);
     let key;
     try {
       const sess = await cdm.openSession();

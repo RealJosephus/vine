@@ -46,6 +46,11 @@ const char *vine_host_name(void)
     return vine_plat_host_name();
 }
 
+int vine_has_embedded_cdm(void)
+{
+    return vine_embedded_cdm(NULL, NULL);
+}
+
 void vine_free(void *ptr)
 {
     free(ptr);
@@ -550,7 +555,7 @@ const vine_profile *vine_cdm_get_profile(const vine_cdm *cdm)
 
 int vine_open(const char *dll_path, const vine_profile *profile, vine_cdm **out)
 {
-    if (!dll_path || !*dll_path || !out) {
+    if (!out) {
         vine_set_error("invalid argument to vine_open");
         return VINE_ERR_INVALID;
     }

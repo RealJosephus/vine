@@ -22,6 +22,9 @@ uint64_t vine_now_ms(void);
 double   vine_wall_time(void);
 void     vine_sleep_ms(uint32_t ms);
 
+/* Embedded CDM image (cdm_embed.c / cdm_embed.S / cdm_embed.rc) */
+int         vine_embedded_cdm(const uint8_t **out_data, size_t *out_size);
+
 /* Platform PE / DLL / VM backend (pe_linux.c or pe_win32.c) */
 const char *vine_plat_host_name(void);
 int         vine_plat_load_dll(const char *path, uint64_t *out_base);

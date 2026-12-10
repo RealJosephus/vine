@@ -109,7 +109,16 @@ export class Cdm {
     this.base = info.base;
   }
 
-  static async open(dllPath, options = {}) {
+  static async open(dllPathOrOptions = {}, maybeOptions = undefined) {
+    let dllPath = null;
+    let options = {};
+    if (typeof dllPathOrOptions === "string") {
+      dllPath = dllPathOrOptions;
+      options = maybeOptions || {};
+    } else if (dllPathOrOptions && typeof dllPathOrOptions === "object") {
+      options = dllPathOrOptions;
+      dllPath = options.dllPath ?? null;
+    }
     const { client, ready } = await RpcClient.spawn(dllPath, options);
     return new Cdm(client, ready);
   }

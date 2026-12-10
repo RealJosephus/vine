@@ -14,19 +14,20 @@ on:
 
 jobs:
   wasm-build:
-    name: build universal wasm runtime (blink.wasm + static musl)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm'
+    name: build universal wasm runtime (blink.wasm + embedded CDM)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm' || inputs.target == 'macos'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: mymindstorm/setup-emsdk@v14
       - name: Build portable 3-file WebAssembly runtime bundle
         run: sh scripts/build-wasm-runtime.sh build/wasm
-      - name: Smoke test blink.wasm version and static binary
+      - name: Smoke test blink.wasm and self-contained embedded CDM binary
         run: |
+          rm -f vendor/widevinecdm.dll
           timeout 15 node build/wasm/blink.js -v
           timeout 15 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl aes
-          timeout 180 env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/test_vine-x86_64-musl --dll vendor/widevinecdm.dll
+          timeout 180 env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/test_vine-x86_64-musl
       - name: Upload universal Wasm runtime bundle
         uses: actions/upload-artifact@v4
         with:
@@ -67,12 +68,13 @@ jobs:
         with:
           name: vine-wasm-runtime
           path: build/wasm
-      - name: Run Node.js Wasm binding test suite (persistent vine serve + E2E)
+      - name: Remove external DLL and run Node.js Wasm binding E2E
         timeout-minutes: 10
         env:
           VINE_TEST_BACKEND: wasm
           VINE_WASM_DIR: ${{ github.workspace }}/build/wasm
         run: |
+          node -e "const fs = require('fs'); fs.rmSync('vendor/widevinecdm.dll', { force: true });"
           node bindings/node/src/cli.mjs aes
           node --test tests/node/binding.test.mjs
 
@@ -103,37 +105,37 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Build native C runtime (x64)
+      - name: Build native C runtime with embedded CDM (x64)
         run: |
           cmake -B build -A x64
           cmake --build build --config Release
-      - name: Native C unit + live CDM tests
-        run: .\build\Release\test_vine.exe --dll vendor/widevinecdm.dll
-      - name: Standalone C CLI E2E key extraction
+          Remove-Item -Force vendor/widevinecdm.dll
+      - name: Native C unit + live embedded CDM tests
+        run: .\build\Release\test_vine.exe
+      - name: Standalone C CLI E2E key extraction (no external DLL)
         run: |
           .\build\Release\vine.exe aes
-          .\build\Release\vine.exe info --dll vendor/widevinecdm.dll
+          .\build\Release\vine.exe info
           python tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- `
             .\build\Release\vine.exe extract `
-            --dll vendor/widevinecdm.dll `
             --pssh-file out/ci/pssh.bin `
             --request-file out/ci/license-request.bin `
             --license-file out/ci/license-response.bin `
             --expect 15b2aaf906ebec6309d40f91289127b8 `
             --out-dir out/ci
           Get-Content out/ci/keys.txt
-      - name: Node.js binding tests (native backend)
+      - name: Node.js binding tests (native backend, embedded CDM)
         env:
           VINE_TEST_BACKEND: native
         run: |
           node --test tests/node/binding.test.mjs
-          node bindings/node/src/cli.mjs run --backend native --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-node
+          node bindings/node/src/cli.mjs run --backend native --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-node
           Get-Content out/ci-node/keys.txt
-      - name: Install and test thin Python binding
+      - name: Install and test thin Python binding (embedded CDM)
         run: |
           python -m pip install -e "bindings/python[test]"
           python -m pytest -v tests/python --junitxml=junit.xml
-          python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-py
+          python -m vine --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-py
           Get-Content out/ci-py/keys.txt
       - name: Upload results
         if: always()
@@ -171,20 +173,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --install-recommends winehq-${{ matrix.flavour }} gcc-mingw-w64-x86-64
           wine --version
-      - name: Cross-build Windows x64 runtime (MinGW)
-        run: make TARGET_OS=windows CC=x86_64-w64-mingw32-gcc all
-      - name: Native C tests under Wine
+      - name: Cross-build Windows x64 runtime with embedded CDM (MinGW)
+        run: |
+          make TARGET_OS=windows CC=x86_64-w64-mingw32-gcc all
+          rm -f vendor/widevinecdm.dll
+      - name: Native C tests under Wine (no external DLL)
         env:
           WINEDEBUG: "-all"
-        run: setarch $(uname -m) -R wine build/test_vine.exe --dll vendor/widevinecdm.dll
+        run: setarch $(uname -m) -R wine build/test_vine.exe
       - name: Standalone C CLI E2E key extraction under Wine
         env:
           WINEDEBUG: "-all"
         run: |
-          setarch $(uname -m) -R wine build/vine.exe info --dll vendor/widevinecdm.dll
+          setarch $(uname -m) -R wine build/vine.exe info
           python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
             setarch $(uname -m) -R wine build/vine.exe extract \
-            --dll vendor/widevinecdm.dll \
             --pssh-file out/ci/pssh.bin \
             --request-file out/ci/license-request.bin \
             --license-file out/ci/license-response.bin \
@@ -201,6 +204,7 @@ jobs:
 
   macos:
     name: macos (${{ matrix.os }}, native blink+SUD)
+    needs: wasm-build
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: ${{ matrix.os }}
     env:
@@ -224,48 +228,21 @@ jobs:
           ./configure
           gmake -j"$(sysctl -n hw.ncpu)" o//blink/blink
           /tmp/blink/o//blink/blink -v
-      - name: Restore Zig toolchain and build cache
-        id: zig-cache
-        uses: actions/cache/restore@v4
+      - name: Download static embedded-CDM runtime binary
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            /tmp/zig
-            /tmp/zig-cache
-          key: macos-zig-${{ runner.arch }}-v1
-      - name: Cross-build static x86_64-linux-musl C runtime with Zig
-        env:
-          ZIG_GLOBAL_CACHE_DIR: /tmp/zig-cache
-          ZIG_LOCAL_CACHE_DIR: /tmp/zig-cache/local
-        run: |
-          if [ ! -x /tmp/zig/zig ]; then
-            ZIG_URL=$(python3 -c 'import json,platform,urllib.request; idx=json.load(urllib.request.urlopen("https://ziglang.org/download/index.json")); k=("aarch64" if platform.machine()=="arm64" else "x86_64")+"-macos"; print(next(v[k]["tarball"] for ver,v in idx.items() if ver!="master" and k in v))')
-            mkdir -p /tmp/zig
-            curl -sSL --connect-timeout 20 --max-time 180 --retry 3 "$ZIG_URL" | tar -xJ --strip-components=1 -C /tmp/zig
-          fi
-          mkdir -p build
-          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c"
-          /tmp/zig/zig cc -target x86_64-linux-musl -O2 -static -Iinclude -DVINE_STATIC -DVINE_NO_DLADDR -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
-          /tmp/zig/zig cc -target x86_64-linux-musl -O2 -static -Iinclude -DVINE_STATIC -DVINE_NO_DLADDR -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
-      - name: Save Zig toolchain and build cache
-        if: steps.zig-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            /tmp/zig
-            /tmp/zig-cache
-          key: macos-zig-${{ runner.arch }}-v1
-      - name: Native C tests under blink
-        env:
-          VINE_NATIVE_FAULT: "1"
-        run: perl -e 'alarm 120; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/test_vine --dll vendor/widevinecdm.dll
-      - name: Standalone C CLI E2E key extraction on macOS
+          name: vine-wasm-runtime
+          path: build/wasm
+      - name: Standalone C CLI tests + E2E key extraction on macOS (no external DLL)
         env:
           VINE_NATIVE_FAULT: "1"
         run: |
-          perl -e 'alarm 120; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/vine info --dll vendor/widevinecdm.dll
+          chmod +x build/wasm/vine-x86_64-musl
+          rm -f vendor/widevinecdm.dll
+          perl -e 'alarm 60; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/wasm/vine-x86_64-musl aes
+          perl -e 'alarm 120; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/wasm/vine-x86_64-musl info
           python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
-            perl -e 'alarm 240; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/vine extract \
-            --dll vendor/widevinecdm.dll \
+            perl -e 'alarm 240; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/wasm/vine-x86_64-musl extract \
             --pssh-file out/ci/pssh.bin \
             --request-file out/ci/license-request.bin \
             --license-file out/ci/license-response.bin \
@@ -311,20 +288,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Build native C runtime
-        run: make CC=${{ matrix.cc }} all
-      - name: Native C tests
+      - name: Build native C runtime with embedded CDM
+        run: |
+          make CC=${{ matrix.cc }} all
+          rm -f vendor/widevinecdm.dll
+      - name: Native C tests (no external DLL)
         run: |
           ulimit -c 0
-          timeout 120 env VINE_NATIVE_FAULT=1 ./build/test_vine --dll vendor/widevinecdm.dll
-      - name: Standalone C CLI E2E key extraction
+          timeout 120 env VINE_NATIVE_FAULT=1 ./build/test_vine
+      - name: Standalone C CLI E2E key extraction (no external DLL)
         run: |
           ulimit -c 0
           ./build/vine aes
-          ./build/vine info --dll vendor/widevinecdm.dll
+          ./build/vine info
           timeout 120 env VINE_NATIVE_FAULT=1 python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
             ./build/vine extract \
-            --dll vendor/widevinecdm.dll \
             --pssh-file out/ci/pssh.bin \
             --request-file out/ci/license-request.bin \
             --license-file out/ci/license-response.bin \
@@ -332,21 +310,21 @@ jobs:
             --out-dir out/ci
           test -s out/ci/keys.txt
           cat out/ci/keys.txt
-      - name: Node.js binding tests (native backend)
+      - name: Node.js binding tests (native backend, embedded CDM)
         env:
           VINE_TEST_BACKEND: native
         run: |
           ulimit -c 0
           node --test tests/node/binding.test.mjs
-          node bindings/node/src/cli.mjs run --backend native --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-node
+          node bindings/node/src/cli.mjs run --backend native --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-node
           test -s out/ci-node/keys.txt
           cat out/ci-node/keys.txt
-      - name: Install and test thin Python binding
+      - name: Install and test thin Python binding (embedded CDM)
         run: |
           ulimit -c 0
           python -m pip install -e "bindings/python[test]"
           timeout 120 env VINE_NATIVE_FAULT=1 python -m pytest -v tests/python --junitxml=junit.xml
-          timeout 120 env VINE_NATIVE_FAULT=1 python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-py
+          timeout 120 env VINE_NATIVE_FAULT=1 python -m vine --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-py
           test -s out/ci-py/keys.txt
           cat out/ci-py/keys.txt
       - name: Upload results
@@ -400,20 +378,20 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install toolchain and Python
         run: ${{ matrix.setup }}
-      - name: Build native C runtime
+      - name: Build native C runtime with embedded CDM
         run: |
           mkdir -p build
-          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c"
-          gcc -O3 -Iinclude -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
-          gcc -O3 -Iinclude -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
-          gcc -O3 -Iinclude -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
-      - name: Native C tests and CLI E2E
+          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c runtime/cdm_embed.c runtime/cdm_embed.S"
+          gcc -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
+          gcc -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
+          gcc -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
+          rm -f vendor/widevinecdm.dll
+      - name: Native C tests and CLI E2E (no external DLL)
         run: |
           ulimit -c 0
-          timeout 120 env VINE_NATIVE_FAULT=1 ./build/test_vine --dll vendor/widevinecdm.dll
+          timeout 120 env VINE_NATIVE_FAULT=1 ./build/test_vine
           timeout 120 env VINE_NATIVE_FAULT=1 ${{ matrix.py }} tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
             ./build/vine extract \
-            --dll vendor/widevinecdm.dll \
             --pssh-file out/ci/pssh.bin \
             --request-file out/ci/license-request.bin \
             --license-file out/ci/license-response.bin \
@@ -421,7 +399,7 @@ jobs:
             --out-dir out/ci
           test -s out/ci/keys.txt
           cat out/ci/keys.txt
-      - name: Thin Python binding tests
+      - name: Thin Python binding tests (embedded CDM)
         env:
           PYTHONPATH: "${{ github.workspace }}/bindings/python/src"
           VINE_NATIVE_FAULT: "1"
@@ -459,20 +437,20 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install toolchain and Python
         run: apk add --no-cache ${{ matrix.pkgs }}
-      - name: Build native C runtime (musl)
+      - name: Build native C runtime with embedded CDM (musl)
         run: |
           mkdir -p build
-          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c"
-          ${{ matrix.cc }} -O3 -Iinclude -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
-          ${{ matrix.cc }} -O3 -Iinclude -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
-          ${{ matrix.cc }} -O3 -Iinclude -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
-      - name: Native C tests and CLI E2E (musl)
+          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c runtime/cdm_embed.c runtime/cdm_embed.S"
+          ${{ matrix.cc }} -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
+          ${{ matrix.cc }} -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
+          ${{ matrix.cc }} -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
+          rm -f vendor/widevinecdm.dll
+      - name: Native C tests and CLI E2E (musl, no external DLL)
         run: |
           ulimit -c 0
-          timeout 120 env VINE_NATIVE_FAULT=1 ./build/test_vine --dll vendor/widevinecdm.dll
+          timeout 120 env VINE_NATIVE_FAULT=1 ./build/test_vine
           timeout 120 env VINE_NATIVE_FAULT=1 python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
             ./build/vine extract \
-            --dll vendor/widevinecdm.dll \
             --pssh-file out/ci/pssh.bin \
             --request-file out/ci/license-request.bin \
             --license-file out/ci/license-response.bin \
@@ -480,7 +458,7 @@ jobs:
             --out-dir out/ci
           test -s out/ci/keys.txt
           cat out/ci/keys.txt
-      - name: Thin Python binding tests (musl)
+      - name: Thin Python binding tests (musl, embedded CDM)
         env:
           PYTHONPATH: "${{ github.workspace }}/bindings/python/src"
           VINE_NATIVE_FAULT: "1"
@@ -517,24 +495,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq box64-generic-arm
           box64 --version
-      - name: Cross-build x86_64 C runtime
+      - name: Cross-build x86_64 C runtime with embedded CDM
         run: |
           mkdir -p build
-          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c"
-          x86_64-linux-gnu-gcc -O3 -Iinclude -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
-          x86_64-linux-gnu-gcc -O3 -Iinclude -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
-          x86_64-linux-gnu-gcc -O3 -Iinclude -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
-      - name: Native C tests under box64
+          SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c runtime/cdm_embed.c runtime/cdm_embed.S"
+          x86_64-linux-gnu-gcc -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
+          x86_64-linux-gnu-gcc -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
+          x86_64-linux-gnu-gcc -O3 -Iinclude -Wa,-I. -DVINE_EMBED_CDM -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
+          rm -f vendor/widevinecdm.dll
+      - name: Native C tests under box64 (no external DLL)
         run: |
           ulimit -c 0
-          timeout 120 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 ./build/test_vine --dll vendor/widevinecdm.dll
+          timeout 120 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 ./build/test_vine
       - name: Standalone C CLI E2E key extraction on Linux ARM64
         run: |
           ulimit -c 0
-          timeout 120 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 ./build/vine info --dll vendor/widevinecdm.dll
+          timeout 120 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 ./build/vine info
           timeout 180 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
             box64 ./build/vine extract \
-            --dll vendor/widevinecdm.dll \
             --pssh-file out/ci/pssh.bin \
             --request-file out/ci/license-request.bin \
             --license-file out/ci/license-response.bin \

@@ -305,6 +305,9 @@ export class RpcClient {
 
     if (backend === "wasm") {
       const bundle = found.wasm;
+      if (process.platform !== "win32") {
+        try { fs.chmodSync(bundle.vineBin, 0o755); } catch {}
+      }
       const tag = `vine-rpc-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
       if (process.platform === "win32") {
         // Keep rpcDir under cwd on Windows so Blink's POSIX VFS can open it with a clean relative path
@@ -321,18 +324,21 @@ export class RpcClient {
         "-m",
         toBlinkPath(bundle.vineBin, cwd),
         "serve",
-        "--dll",
-        toBlinkPath(dllPath, cwd),
         "--rpc-dir",
         toBlinkPath(rpcDir, cwd),
       ];
+      if (dllPath) {
+        args.push("--dll", toBlinkPath(dllPath, cwd));
+      }
       child = spawn(process.execPath, args, {
         cwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
     } else {
-      child = spawn(found.native, ["serve", "--dll", path.resolve(dllPath)], {
+      const args = ["serve"];
+      if (dllPath) args.push("--dll", path.resolve(dllPath));
+      child = spawn(found.native, args, {
         cwd,
         env,
         stdio: ["pipe", "pipe", "pipe"],

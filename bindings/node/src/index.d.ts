@@ -1,6 +1,7 @@
 export type BackendKind = "auto" | "wasm" | "native";
 
 export interface OpenOptions {
+  dllPath?: string;
   backend?: BackendKind;
   wasmDir?: string;
   nativeBin?: string;
@@ -55,6 +56,7 @@ export class Cdm {
   readonly host: string;
   readonly version: string;
   readonly base: string;
+  static open(options?: OpenOptions): Promise<Cdm>;
   static open(dllPath: string, options?: OpenOptions): Promise<Cdm>;
   info(): Promise<{ host: string; version: string; base: string }>;
   aesSelfTest(): Promise<boolean>;

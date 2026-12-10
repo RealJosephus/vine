@@ -107,6 +107,9 @@ def load() -> ctypes.CDLL:
     lib.vine_last_error.argtypes = []
     lib.vine_last_error.restype = c_char_p
 
+    lib.vine_has_embedded_cdm.argtypes = []
+    lib.vine_has_embedded_cdm.restype = c_int
+
     lib.vine_profile_default.argtypes = [POINTER(CProfile)]
     lib.vine_profile_default.restype = None
 

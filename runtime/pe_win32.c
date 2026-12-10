@@ -49,11 +49,111 @@ void vine_sleep_ms(uint32_t ms)
     Sleep(ms);
 }
 
+static uint64_t fnv1a_64(const uint8_t *data, size_t len)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static int materialize_embedded_dll(wchar_t out_path[MAX_PATH])
+{
+    const uint8_t *data = NULL;
+    size_t size = 0;
+    if (!vine_embedded_cdm(&data, &size)) {
+        vine_set_error("no embedded CDM in binary and no dll_path provided");
+        return VINE_ERR_LOAD;
+    }
+
+    wchar_t tmpdir[MAX_PATH];
+    DWORD tlen = GetTempPathW(MAX_PATH, tmpdir);
+    if (tlen == 0 || tlen >= MAX_PATH - 64) {
+        vine_set_error("GetTempPathW failed");
+        return VINE_ERR_IO;
+    }
+    while (tlen > 0 && (tmpdir[tlen - 1] == L'\\' || tmpdir[tlen - 1] == L'/'))
+        tmpdir[--tlen] = L'\0';
+
+    uint64_t hash = fnv1a_64(data, size);
+    _snwprintf(out_path, MAX_PATH, L"%ls\\vine-cdm-%016llx.dll",
+               tmpdir, (unsigned long long)hash);
+    out_path[MAX_PATH - 1] = L'\0';
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(out_path, GetFileExInfoStandard, &fad)) {
+        uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+        if (fsz == (uint64_t)size)
+            return VINE_OK;
+    }
+
+    wchar_t tmpfile[MAX_PATH];
+    _snwprintf(tmpfile, MAX_PATH, L"%ls\\vine-cdm-%016llx-%lu-%lu.tmp",
+               tmpdir, (unsigned long long)hash,
+               (unsigned long)GetCurrentProcessId(),
+               (unsigned long)GetCurrentThreadId());
+    tmpfile[MAX_PATH - 1] = L'\0';
+
+    HANDLE fh = CreateFileW(tmpfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) {
+        vine_set_error("cannot create embedded CDM cache file (error %lu)",
+                       (unsigned long)GetLastError());
+        return VINE_ERR_IO;
+    }
+
+    size_t off = 0;
+    while (off < size) {
+        DWORD chunk = (size - off) > (1u << 20) ? (1u << 20) : (DWORD)(size - off);
+        DWORD wrote = 0;
+        if (!WriteFile(fh, data + off, chunk, &wrote, NULL) || wrote == 0) {
+            DWORD err = GetLastError();
+            CloseHandle(fh);
+            DeleteFileW(tmpfile);
+            vine_set_error("WriteFile failed for embedded CDM (error %lu)", (unsigned long)err);
+            return VINE_ERR_IO;
+        }
+        off += wrote;
+    }
+    CloseHandle(fh);
+
+    if (!MoveFileExW(tmpfile, out_path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmpfile);
+        /* Another process may have materialized the exact same file concurrently */
+        if (GetFileAttributesExW(out_path, GetFileExInfoStandard, &fad)) {
+            uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+            if (fsz == (uint64_t)size)
+                return VINE_OK;
+        }
+        vine_set_error("MoveFileExW failed for embedded CDM (error %lu)",
+                       (unsigned long)GetLastError());
+        return VINE_ERR_IO;
+    }
+    return VINE_OK;
+}
+
 int vine_plat_load_dll(const char *path, uint64_t *out_base)
 {
-    if (!path || !*path || !out_base) {
-        vine_set_error("invalid dll path");
+    if (!out_base) {
+        vine_set_error("invalid out_base");
         return VINE_ERR_INVALID;
+    }
+
+    if (!path || !*path) {
+        wchar_t cached[MAX_PATH];
+        int rc = materialize_embedded_dll(cached);
+        if (rc != VINE_OK)
+            return rc;
+        HMODULE mod = LoadLibraryW(cached);
+        if (!mod) {
+            vine_set_error("LoadLibraryW failed for embedded CDM (error %lu)",
+                           (unsigned long)GetLastError());
+            return VINE_ERR_LOAD;
+        }
+        *out_base = (uint64_t)(uintptr_t)mod;
+        return VINE_OK;
     }
 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);

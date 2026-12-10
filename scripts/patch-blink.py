@@ -104,6 +104,37 @@ def patch_wasm(root: Path) -> None:
     t = t.replace(ex_old, "", 1)
     bc.write_text(t, encoding="utf-8")
 
+    # On Windows Node.js (NODERAWFS) and zip artifacts, ELF binaries have no POSIX +x bit.
+    ld = root / "blink" / "loader.c"
+    t = ld.read_text(encoding="utf-8")
+    exec_chk = "  if (!IsWindows() && !(st->st_mode & 0111) && !IsBinFile(prog) &&"
+    assert exec_chk in t
+    t = t.replace(
+        exec_chk,
+        "#ifndef __EMSCRIPTEN__\n"
+        + exec_chk,
+        1,
+    )
+    exec_end = '    LOGF("execve needs chmod +x");\n    errno = EACCES;\n    return -1;\n  }'
+    assert exec_end in t
+    t = t.replace(exec_end, exec_end + "\n#endif", 1)
+    ld.write_text(t, encoding="utf-8")
+
+    cv = root / "blink" / "commandv.c"
+    t = cv.read_text(encoding="utf-8")
+    acc = "return !VfsAccess(AT_FDCWD, ps->path, X_OK, 0);"
+    assert acc in t
+    t = t.replace(
+        acc,
+        "#ifdef __EMSCRIPTEN__\n"
+        "  return !VfsAccess(AT_FDCWD, ps->path, R_OK, 0);\n"
+        "#else\n"
+        "  return !VfsAccess(AT_FDCWD, ps->path, X_OK, 0);\n"
+        "#endif",
+        1,
+    )
+    cv.write_text(t, encoding="utf-8")
+
     mm = root / "blink" / "memorymalloc.c"
     t = mm.read_text(encoding="utf-8")
     ab = 'void *AllocateBig(size_t n, int prot, int flags, int fd, off_t off) {\n  void *p = Mmap(0, n, prot, flags, fd, off, "big");'
@@ -135,7 +166,11 @@ def patch_wasm(root: Path) -> None:
     cfg = (root / "config.h.in").read_text(encoding="utf-8")
     for macro in (
         "DISABLE_JIT",
+        "DISABLE_OVERLAYS",
+        "DISABLE_SOCKETS",
         "DISABLE_METAL",
+        "DISABLE_ROM",
+        "DISABLE_BCD",
         "DISABLE_DISASSEMBLER",
         "DISABLE_BACKTRACE",
         "DISABLE_ANCILLARY",

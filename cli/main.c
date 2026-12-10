@@ -15,6 +15,7 @@
   static void cli_sleep_ms(uint32_t ms) { Sleep(ms); }
   static void cli_mkdir(const char *p) { _mkdir(p); }
 #else
+  #include <fcntl.h>
   #include <time.h>
   #include <unistd.h>
   static uint64_t cli_now_ms(void)
@@ -84,6 +85,44 @@ static void to_hex(const uint8_t *in, size_t len, char *out)
 
 static uint8_t *read_file_all(const char *path, size_t *out_len)
 {
+#if !defined(_WIN32)
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz + 1);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t r = read(fd, buf + got, sz - got);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != sz) {
+        free(buf);
+        return NULL;
+    }
+    buf[got] = 0;
+    *out_len = got;
+    return buf;
+#else
     FILE *f = fopen(path, "rb");
     if (!f)
         return NULL;
@@ -111,6 +150,7 @@ static uint8_t *read_file_all(const char *path, size_t *out_len)
     buf[got] = 0;
     *out_len = got;
     return buf;
+#endif
 }
 
 static int write_file_atomic(const char *path, const uint8_t *data, size_t len)
@@ -121,6 +161,36 @@ static int write_file_atomic(const char *path, const uint8_t *data, size_t len)
         return -1;
     snprintf(tmp, plen + 8, "%s.tmp", path);
 
+#if !defined(_WIN32)
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        free(tmp);
+        return -1;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            unlink(tmp);
+            free(tmp);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+    int rc = rename(tmp, path);
+    if (rc != 0)
+        unlink(tmp);
+    free(tmp);
+    return rc;
+#else
     FILE *f = fopen(tmp, "wb");
     if (!f) {
         free(tmp);
@@ -133,14 +203,13 @@ static int write_file_atomic(const char *path, const uint8_t *data, size_t len)
         free(tmp);
         return -1;
     }
-#if defined(_WIN32)
     remove(path);
-#endif
     int rc = rename(tmp, path);
     if (rc != 0)
         remove(tmp);
     free(tmp);
     return rc;
+#endif
 }
 
 static void ensure_parent_dir(const char *path)
@@ -206,13 +275,14 @@ static void usage(void)
 
 static int cmd_info(int argc, char **argv)
 {
-    const char *dll = "vendor/widevinecdm.dll";
+    const char *dll = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc)
             dll = argv[++i];
     }
 
     printf("host        : %s\n", vine_host_name());
+    printf("embedded    : %s\n", vine_has_embedded_cdm() ? "yes" : "no");
     vine_cdm *cdm = NULL;
     int rc = vine_open(dll, NULL, &cdm);
     if (rc != VINE_OK) {
@@ -237,7 +307,7 @@ static int cmd_aes(void)
 
 static int cmd_challenge(int argc, char **argv)
 {
-    const char *dll = "vendor/widevinecdm.dll";
+    const char *dll = NULL;
     const char *pssh_hex = NULL;
     const char *pssh_file = NULL;
     const char *kid_hex = NULL;
@@ -302,7 +372,7 @@ static int cmd_challenge(int argc, char **argv)
 
 static int cmd_extract(int argc, char **argv)
 {
-    const char *dll = "vendor/widevinecdm.dll";
+    const char *dll = NULL;
     const char *pssh_hex = NULL;
     const char *pssh_file = NULL;
     const char *kid_hex = NULL;
@@ -808,7 +878,7 @@ static void sb_append_err(strbuf *sb, uint64_t id, int code, const char *msg)
 
 static int cmd_serve(int argc, char **argv)
 {
-    const char *dll = "vendor/widevinecdm.dll";
+    const char *dll = NULL;
     const char *rpc_dir = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc) dll = argv[++i];

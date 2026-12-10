@@ -1,10 +1,18 @@
-CC      ?= cc
-CFLAGS  ?= -O3 -Wall -Wextra -Iinclude
-LDFLAGS ?=
-LDLIBS  ?= -lpthread
-OUT     ?= build
+CC        ?= cc
+CFLAGS    ?= -O3 -Wall -Wextra -Iinclude
+LDFLAGS   ?=
+LDLIBS    ?= -lpthread
+OUT       ?= build
+EMBED_CDM ?= 1
 
-CORE_SRCS := runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c
+CORE_SRCS := runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/cdm_embed.c
+
+ifeq ($(EMBED_CDM),1)
+  CORE_SRCS += runtime/cdm_embed.S
+  EMBED_FLAGS := -DVINE_EMBED_CDM -Wa,-I.
+else
+  EMBED_FLAGS :=
+endif
 
 ifeq ($(TARGET_OS),windows)
   PLAT_SRC := runtime/pe_win32.c
@@ -35,20 +43,20 @@ $(OUT):
 shared: $(SHLIB)
 
 $(SHLIB): $(ALL_SRCS) include/vine.h runtime/vine_internal.h | $(OUT)
-	$(CC) $(CFLAGS) $(SHFLAGS) -o $@ $(ALL_SRCS) $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(EMBED_FLAGS) $(SHFLAGS) -o $@ $(ALL_SRCS) $(LDFLAGS) $(LDLIBS)
 
 cli: $(CLI_BIN)
 
 $(CLI_BIN): $(ALL_SRCS) cli/main.c include/vine.h runtime/vine_internal.h | $(OUT)
-	$(CC) $(CFLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(EMBED_FLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
 
 static-cli: $(ALL_SRCS) cli/main.c include/vine.h runtime/vine_internal.h | $(OUT)
-	$(CC) $(CFLAGS) -static -DVINE_STATIC -DVINE_NO_DLADDR -o $(OUT)/vine-x86_64-musl $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(EMBED_FLAGS) -static -DVINE_STATIC -DVINE_NO_DLADDR -o $(OUT)/vine-x86_64-musl $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
 
 test: $(TEST_BIN)
 
 $(TEST_BIN): $(ALL_SRCS) tests/test_vine.c include/vine.h runtime/vine_internal.h | $(OUT)
-	$(CC) $(CFLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) tests/test_vine.c $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(EMBED_FLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) tests/test_vine.c $(LDFLAGS) $(LDLIBS)
 
 clean:
 	rm -rf $(OUT)

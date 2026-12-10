@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,7 +7,6 @@ import { Cdm, aes, detectBackends, license, pssh, vector } from "../../bindings/
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
-const DLL = path.join(ROOT, "vendor", "widevinecdm.dll");
 const VECTOR = path.join(ROOT, "tests", "vectors", "axinom-cmaf-h264-singlekey");
 const EXPECTED_KID = "302f80dd411e4886bca5bb1f8018a024";
 const EXPECTED_KEY = "15b2aaf906ebec6309d40f91289127b8";
@@ -41,11 +39,7 @@ test("Widevine PSSH build and parse round-trip", () => {
   assert.equal(Buffer.from(vecKids[0]).toString("hex"), EXPECTED_KID);
 });
 
-test("Live CDM E2E key extraction via persistent vine serve", async (t) => {
-  if (!fs.existsSync(DLL)) {
-    t.skip("vendor/widevinecdm.dll not present");
-    return;
-  }
+test("Live CDM E2E key extraction via embedded CDM + persistent vine serve", async (t) => {
   const found = detectBackends();
   if (REQUESTED_BACKEND === "wasm" && !found.wasm) {
     t.skip("Wasm runtime bundle not available");
@@ -62,7 +56,8 @@ test("Live CDM E2E key extraction via persistent vine serve", async (t) => {
 
   const desc = vector.load(VECTOR);
   const t0 = Date.now();
-  const cdm = await Cdm.open(DLL, { backend: REQUESTED_BACKEND });
+  // No DLL path passed — uses the embedded CDM directly
+  const cdm = await Cdm.open({ backend: REQUESTED_BACKEND });
   try {
     assert.ok(cdm.version.length > 0);
     assert.ok(cdm.base.startsWith("0x"));

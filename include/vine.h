@@ -90,10 +90,11 @@ typedef struct vine_key_info {
 /* Diagnostics & helpers */
 VINE_API const char *vine_host_name(void);
 VINE_API const char *vine_last_error(void);
+VINE_API int         vine_has_embedded_cdm(void);
 VINE_API void        vine_profile_default(vine_profile *out);
 VINE_API void        vine_free(void *ptr);
 
-/* CDM instance lifecycle */
+/* CDM instance lifecycle (dll_path == NULL uses embedded CDM) */
 VINE_API int         vine_open(const char *dll_path,
                                const vine_profile *profile,
                                vine_cdm **out);

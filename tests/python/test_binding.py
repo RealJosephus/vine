@@ -56,12 +56,14 @@ def test_cli_aes():
 
 
 @pytest.mark.cdm
-def test_live_cdm_extraction(dll_path, vector_path):
+def test_live_cdm_extraction(vector_path):
     ok, why = vine.available()
     if not ok:
         pytest.skip(why)
+    assert vine.has_embedded_cdm() is True
     desc = vector.load(vector_path)
-    with vine.Cdm(dll_path) as cdm:
+    # No DLL path passed — uses the embedded CDM directly
+    with vine.Cdm() as cdm:
         assert cdm.version
         assert cdm.base != 0
         assert cdm.has_export("CreateCdmInstance")
@@ -91,11 +93,11 @@ def test_live_cdm_extraction(dll_path, vector_path):
 
 
 @pytest.mark.cdm
-def test_cli_run_and_info(dll_path, vector_path, tmp_path):
+def test_cli_run_and_info(vector_path, tmp_path):
     ok, why = vine.available()
     if not ok:
         pytest.skip(why)
-    assert cli.main(["info", "--dll", dll_path]) == 0
-    assert cli.main(["--dll", dll_path, "--vector", vector_path, "--out", str(tmp_path)]) == 0
+    assert cli.main(["info"]) == 0
+    assert cli.main(["--vector", vector_path, "--out", str(tmp_path)]) == 0
     assert (tmp_path / "keys.txt").read_text(encoding="utf-8").strip() == f"{EXPECTED_KID}:{EXPECTED_KEY}"
-    assert cli.main(["--dll", dll_path, "--vector", vector_path, "--out", str(tmp_path / "bad"), "--expect", "00" * 16]) == 1
+    assert cli.main(["--vector", vector_path, "--out", str(tmp_path / "bad"), "--expect", "00" * 16]) == 1

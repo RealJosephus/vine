@@ -123,11 +123,14 @@ int main(int argc, char **argv)
     test_profile_and_host();
 
     const char *dll = NULL;
+    int skip_cdm = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc)
             dll = argv[++i];
+        else if (strcmp(argv[i], "--no-cdm") == 0)
+            skip_cdm = 1;
     }
-    if (dll)
+    if (!skip_cdm && (dll || vine_has_embedded_cdm()))
         test_live_cdm(dll);
 
     if (g_failures == 0) {

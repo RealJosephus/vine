@@ -160,8 +160,6 @@ static const char *sym_name(u64 addr, u64 *off)
 static u8 *g_base;
 static u64 g_img_size;
 static u64 g_pref_base;
-static u8 *g_file;
-static size_t g_file_len;
 static u32 g_pe;
 static u32 g_entry;
 static u32 g_dir[16][2];
@@ -2542,44 +2540,32 @@ static void *resolve(const char *dll, const char *name)
 
 /* --------------------------------------------------------------- loader */
 
-static int map_image(const char *path)
+static int map_image_mem(const u8 *buf, size_t len, const char *label)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "[native] cannot open %s: %s\n", path, strerror(errno));
+    if (!buf || len < 0x100) {
+        fprintf(stderr, "[native] empty PE buffer\n");
         return 0;
     }
-    fseek(f, 0, SEEK_END);
-    long len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    g_file = malloc((size_t)len);
-    g_file_len = (size_t)len;
-    if (fread(g_file, 1, g_file_len, f) != g_file_len) {
-        fprintf(stderr, "[native] short read\n");
-        return 0;
-    }
-    fclose(f);
-
-    if (rd16(g_file) != 0x5a4d) {
+    if (rd16(buf) != 0x5a4d) {
         fprintf(stderr, "[native] not a PE\n");
         return 0;
     }
-    g_pe = rd32(g_file + 0x3c);
-    if (rd32(g_file + g_pe) != 0x00004550) {
+    g_pe = rd32(buf + 0x3c);
+    if (g_pe + 24 > len || rd32(buf + g_pe) != 0x00004550) {
         fprintf(stderr, "[native] bad PE signature\n");
         return 0;
     }
-    u32 optsz = rd16(g_file + g_pe + 20);
-    u8 *opt = g_file + g_pe + 24;
+    u32 optsz = rd16(buf + g_pe + 20);
+    const u8 *opt = buf + g_pe + 24;
     int plus = rd16(opt) == 0x20b;
     g_pref_base = plus ? rd64(opt + 24) : rd32(opt + 28);
     g_img_size = rd32(opt + 56);
     u32 hdrs = rd32(opt + 60);
     g_entry = rd32(opt + 16);
-    u32 ddoff = (u32)(opt - g_file) + (plus ? 112 : 96);
+    u32 ddoff = (u32)(opt - buf) + (plus ? 112 : 96);
     for (int i = 0; i < 16; i++) {
-        g_dir[i][0] = rd32(g_file + ddoff + i * 8);
-        g_dir[i][1] = rd32(g_file + ddoff + i * 8 + 4);
+        g_dir[i][0] = rd32(buf + ddoff + i * 8);
+        g_dir[i][1] = rd32(buf + ddoff + i * 8 + 4);
     }
 
     void *p = mmap((void *)(uintptr_t)g_pref_base, (size_t)g_img_size,
@@ -2594,17 +2580,17 @@ static int map_image(const char *path)
         }
     }
     g_base = p;
-    memcpy(g_base, g_file, hdrs);
+    memcpy(g_base, buf, hdrs);
 
-    u32 nsec = rd16(g_file + g_pe + 6);
-    const u8 *sec = g_file + g_pe + 24 + optsz;
+    u32 nsec = rd16(buf + g_pe + 6);
+    const u8 *sec = buf + g_pe + 24 + optsz;
     for (u32 i = 0; i < nsec; i++) {
         u32 vsz = rd32(sec + i * 40 + 8);
         u32 va = rd32(sec + i * 40 + 12);
         u32 rsz = rd32(sec + i * 40 + 16);
         u32 raw = rd32(sec + i * 40 + 20);
         if (rsz && raw)
-            memcpy(g_base + va, g_file + raw, rsz);
+            memcpy(g_base + va, buf + raw, rsz);
         if (vsz > rsz)
             memset(g_base + va + rsz, 0, vsz - rsz);
     }
@@ -2631,14 +2617,51 @@ static int map_image(const char *path)
         }
     }
 
-    free(g_file);
-    g_file = NULL;
-    g_file_len = 0;
-
-    VLOG("[native] image %s base %p size %#llx (preferred %#llx)\n", path,
+    VLOG("[native] image %s base %p size %#llx (preferred %#llx)\n", label,
          (void *)g_base, (unsigned long long)g_img_size,
          (unsigned long long)g_pref_base);
     return 1;
+}
+
+static int map_image_file(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "[native] cannot open %s: %s\n", path, strerror(errno));
+        return 0;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+    size_t len = (size_t)st.st_size;
+    u8 *buf = malloc(len);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != len) {
+        free(buf);
+        fprintf(stderr, "[native] short read\n");
+        return 0;
+    }
+    int r = map_image_mem(buf, len, path);
+    free(buf);
+    return r;
 }
 
 static void bind_imports(void)
@@ -3675,8 +3698,8 @@ void vine_plat_call_core(uint64_t entry,
 
 int vine_plat_load_dll(const char *path, uint64_t *out_base)
 {
-    if (!path || !*path || !out_base) {
-        vine_set_error("invalid dll path");
+    if (!out_base) {
+        vine_set_error("invalid out_base");
         return VINE_ERR_INVALID;
     }
     pthread_mutex_lock(&g_init_lock);
@@ -3684,6 +3707,15 @@ int vine_plat_load_dll(const char *path, uint64_t *out_base)
         *out_base = (uint64_t)(uintptr_t)g_base;
         pthread_mutex_unlock(&g_init_lock);
         return VINE_OK;
+    }
+
+    const u8 *emb_data = NULL;
+    size_t emb_size = 0;
+    int use_embedded = (!path || !*path);
+    if (use_embedded && !vine_embedded_cdm(&emb_data, &emb_size)) {
+        pthread_mutex_unlock(&g_init_lock);
+        vine_set_error("no embedded CDM in binary and no dll_path provided");
+        return VINE_ERR_LOAD;
     }
 
     g_verbose = getenv("VINE_DEBUG") != NULL;
@@ -3716,9 +3748,11 @@ int vine_plat_load_dll(const char *path, uint64_t *out_base)
         g_teb_key_ready = 1;
     pthread_mutex_init(&g_once.lock, NULL);
 
-    if (!map_image(path)) {
+    int mapped = use_embedded ? map_image_mem(emb_data, emb_size, "<embedded>")
+                              : map_image_file(path);
+    if (!mapped) {
         pthread_mutex_unlock(&g_init_lock);
-        vine_set_error("failed to map PE image: %s", path);
+        vine_set_error("failed to map PE image: %s", use_embedded ? "<embedded>" : path);
         return VINE_ERR_LOAD;
     }
     bind_imports();

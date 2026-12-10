@@ -20,6 +20,7 @@ __all__ = [
     "aes_k10",
     "aes_self_test",
     "available",
+    "has_embedded_cdm",
     "host_name",
     "license",
     "pssh_build",
@@ -107,6 +108,10 @@ def available() -> tuple[bool, str]:
 
 def host_name() -> str:
     return _lib.load().vine_host_name().decode("utf-8")
+
+
+def has_embedded_cdm() -> bool:
+    return bool(_lib.load().vine_has_embedded_cdm())
 
 
 def _check(lib: ctypes.CDLL, rc: int, op: str) -> None:
@@ -213,7 +218,7 @@ class Session:
 
 
 class Cdm:
-    def __init__(self, dll_path: str, *, profile: Profile | None = None):
+    def __init__(self, dll_path: str | None = None, *, profile: Profile | None = None):
         self._lib = _lib.load()
         self._handle = c_void_p()
         cprof_ptr = None
@@ -232,7 +237,8 @@ class Cdm:
                 change_list=cl_bytes,
             )
             cprof_ptr = byref(cprof)
-        rc = self._lib.vine_open(dll_path.encode("utf-8"), cprof_ptr, byref(self._handle))
+        path_arg = dll_path.encode("utf-8") if dll_path else None
+        rc = self._lib.vine_open(path_arg, cprof_ptr, byref(self._handle))
         _check(self._lib, rc, "vine_open")
 
     def close(self) -> None:

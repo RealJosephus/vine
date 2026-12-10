@@ -8,7 +8,7 @@ import time
 
 from . import Cdm, aes_self_test, available, host_name, license as lic, vector as vec
 
-DEFAULT_DLL = "vendor/widevinecdm.dll"
+DEFAULT_DLL = None
 
 
 def cmd_run(args) -> int:
