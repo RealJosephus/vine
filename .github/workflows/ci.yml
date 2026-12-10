@@ -10,9 +10,72 @@ on:
         description: which platform to run
         type: choice
         default: all
-        options: [all, windows, wine, macos, wasm, native, alpine, distros, linux-arm64]
+        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64]
 
 jobs:
+  wasm-build:
+    name: build universal wasm runtime (blink.wasm + static musl)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+      - name: Build portable 3-file WebAssembly runtime bundle
+        run: sh scripts/build-wasm-runtime.sh build/wasm
+      - name: Smoke test blink.wasm version and static binary
+        run: |
+          timeout 15 node build/wasm/blink.js -v
+          timeout 15 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl aes
+          timeout 180 env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/test_vine-x86_64-musl --dll vendor/widevinecdm.dll
+      - name: Upload universal Wasm runtime bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: vine-wasm-runtime
+          path: |
+            build/wasm/blink.js
+            build/wasm/blink.wasm
+            build/wasm/vine-x86_64-musl
+
+  node-wasm:
+    name: node-wasm (${{ matrix.os }}, node ${{ matrix.node }})
+    needs: wasm-build
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: "22"
+          - os: ubuntu-24.04-arm
+            node: "22"
+          - os: macos-15
+            node: "22"
+          - os: macos-26-intel
+            node: "22"
+          - os: windows-latest
+            node: "22"
+          - os: windows-11-arm
+            node: "22"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Download universal Wasm runtime bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vine-wasm-runtime
+          path: build/wasm
+      - name: Run Node.js Wasm binding test suite (persistent vine serve + E2E)
+        timeout-minutes: 10
+        env:
+          VINE_TEST_BACKEND: wasm
+          VINE_WASM_DIR: ${{ github.workspace }}/build/wasm
+        run: |
+          node bindings/node/src/cli.mjs aes
+          node --test tests/node/binding.test.mjs
+
   windows:
     name: windows (${{ matrix.os }}, py${{ matrix.python }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
@@ -37,6 +100,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Build native C runtime (x64)
         run: |
           cmake -B build -A x64
@@ -56,6 +122,13 @@ jobs:
             --expect 15b2aaf906ebec6309d40f91289127b8 `
             --out-dir out/ci
           Get-Content out/ci/keys.txt
+      - name: Node.js binding tests (native backend)
+        env:
+          VINE_TEST_BACKEND: native
+        run: |
+          node --test tests/node/binding.test.mjs
+          node bindings/node/src/cli.mjs run --backend native --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-node
+          Get-Content out/ci-node/keys.txt
       - name: Install and test thin Python binding
         run: |
           python -m pip install -e "bindings/python[test]"
@@ -127,7 +200,7 @@ jobs:
           path: out/ci
 
   macos:
-    name: macos (${{ matrix.os }}, blink+SUD)
+    name: macos (${{ matrix.os }}, native blink+SUD)
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: ${{ matrix.os }}
     env:
@@ -145,70 +218,7 @@ jobs:
       - name: Build blink with PR_SET_SYSCALL_USER_DISPATCH
         run: |
           git clone --depth 1 https://github.com/jart/blink.git /tmp/blink
-          python3 - <<'PY'
-          from pathlib import Path
-
-          mh = Path("/tmp/blink/blink/machine.h")
-          t = mh.read_text()
-          assert "bool traprdtsc;" in t
-          t = t.replace(
-              "bool traprdtsc;",
-              "bool traprdtsc;\n  bool sud_enabled;\n  u64 sud_allow_off;\n  u64 sud_allow_len;\n  i64 sud_sel;",
-              1,
-          )
-          mh.write_text(t)
-
-          sc = Path("/tmp/blink/blink/syscall.c")
-          t = sc.read_text()
-          pr_hook = "    case PR_SET_TSC_LINUX:\n      return SysPrctlSetTsc(m, arg2);"
-          assert pr_hook in t
-          t = t.replace(
-              pr_hook,
-              pr_hook + """
-              case 59: /* PR_SET_SYSCALL_USER_DISPATCH */
-                if (arg2 == 0) {
-                  m->sud_enabled = false;
-                  return 0;
-                }
-                if (arg2 == 1) {
-                  m->sud_enabled = true;
-                  m->sud_allow_off = (u64)arg3;
-                  m->sud_allow_len = (u64)arg4;
-                  m->sud_sel = (i64)arg5;
-                  return 0;
-                }
-                return einval();""",
-              1,
-          )
-          op_hook = "void OpSyscall(P) {\n  size_t mark;\n  u64 ax, di, si, dx, r0, r8, r9;\n  unassert(!m->nofault);"
-          assert op_hook in t
-          t = t.replace(
-              op_hook,
-              op_hook + """
-            if (m->sud_enabled &&
-                (m->ip < m->sud_allow_off ||
-                 m->ip >= m->sud_allow_off + m->sud_allow_len)) {
-              u8 sel = 1;
-              if (!m->sud_sel ||
-                  (CopyFromUserRead(m, &sel, m->sud_sel, 1) == 0 && sel != 0)) {
-                DeliverSignal(m, SIGSYS_LINUX, 2);
-                return;
-              }
-            }""",
-              1,
-          )
-          sc.write_text(t)
-
-          uop = Path("/tmp/blink/blink/uop.c")
-          pre, post = uop.read_text().split("#else  /* !X86_INTRINSICS */", 1)
-          for bits, ty in ((32, "u32"), (16, "u16"), (8, "u8")):
-              for op in ("Sub", "Add", "Adc", "Sbb"):
-                  old = f"Fast{op}{bits}(struct Machine *m, u64 x, u64 y) {{"
-                  new = f"Fast{op}{bits}(struct Machine *m, u64 x64, u64 y64) {{\n  {ty} x = x64, y = y64;"
-                  assert old in post, old
-                  post = post.replace(old, new, 1)
-          uop.write_text(pre + "#else  /* !X86_INTRINSICS */" + post)
-          PY
+          python3 scripts/patch-blink.py native /tmp/blink
           cd /tmp/blink
           brew install make
           ./configure
@@ -222,7 +232,7 @@ jobs:
             /tmp/zig
             /tmp/zig-cache
           key: macos-zig-${{ runner.arch }}-v1
-      - name: Cross-build x86_64-linux-musl C runtime with Zig
+      - name: Cross-build static x86_64-linux-musl C runtime with Zig
         env:
           ZIG_GLOBAL_CACHE_DIR: /tmp/zig-cache
           ZIG_LOCAL_CACHE_DIR: /tmp/zig-cache/local
@@ -234,9 +244,8 @@ jobs:
           fi
           mkdir -p build
           SRCS="runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c"
-          /tmp/zig/zig cc -target x86_64-linux-musl -O3 -Iinclude -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so $SRCS -lpthread
-          /tmp/zig/zig cc -target x86_64-linux-musl -O3 -Iinclude -rdynamic -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
-          /tmp/zig/zig cc -target x86_64-linux-musl -O3 -Iinclude -rdynamic -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
+          /tmp/zig/zig cc -target x86_64-linux-musl -O2 -static -Iinclude -DVINE_STATIC -DVINE_NO_DLADDR -Wall -Wextra -o build/vine $SRCS cli/main.c -lpthread
+          /tmp/zig/zig cc -target x86_64-linux-musl -O2 -static -Iinclude -DVINE_STATIC -DVINE_NO_DLADDR -Wall -Wextra -o build/test_vine $SRCS tests/test_vine.c -lpthread
       - name: Save Zig toolchain and build cache
         if: steps.zig-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -245,22 +254,12 @@ jobs:
             /tmp/zig
             /tmp/zig-cache
           key: macos-zig-${{ runner.arch }}-v1
-      - name: Prepare Alpine x86_64 musl loader sysroot
-        timeout-minutes: 5
-        run: |
-          ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64"
-          TAR=$(curl -sSL --connect-timeout 20 --max-time 180 --retry 3 "$ALPINE_URL/latest-releases.yaml" | grep -oE 'alpine-minirootfs-[0-9.]+-x86_64\.tar\.gz' | head -1)
-          mkdir -p /tmp/alpine
-          curl -sSL --connect-timeout 20 --max-time 180 --retry 3 "$ALPINE_URL/$TAR" | tar -xz -C /tmp/alpine
       - name: Native C tests under blink
         env:
-          BLINK_OVERLAYS: "/tmp/alpine:"
           VINE_NATIVE_FAULT: "1"
-        run: |
-          perl -e 'alarm 120; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/test_vine --dll vendor/widevinecdm.dll
+        run: perl -e 'alarm 120; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/test_vine --dll vendor/widevinecdm.dll
       - name: Standalone C CLI E2E key extraction on macOS
         env:
-          BLINK_OVERLAYS: "/tmp/alpine:"
           VINE_NATIVE_FAULT: "1"
         run: |
           perl -e 'alarm 120; exec @ARGV' -- /tmp/blink/o//blink/blink -m ./build/vine info --dll vendor/widevinecdm.dll
@@ -279,201 +278,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: run-macos-${{ matrix.os }}
-          path: out/ci
-
-  wasm:
-    name: wasm (emscripten, node, blink+SUD)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'wasm'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mymindstorm/setup-emsdk@v14
-      - name: Build blink.wasm with PR_SET_SYSCALL_USER_DISPATCH
-        run: |
-          git clone --depth 1 https://github.com/jart/blink.git /tmp/blink
-          python3 - <<'PY'
-          from pathlib import Path
-
-          mh = Path("/tmp/blink/blink/machine.h")
-          t = mh.read_text()
-          assert "bool traprdtsc;" in t
-          t = t.replace(
-              "bool traprdtsc;",
-              "bool traprdtsc;\n  bool sud_enabled;\n  u64 sud_allow_off;\n  u64 sud_allow_len;\n  i64 sud_sel;",
-              1,
-          )
-          mh.write_text(t)
-
-          sc = Path("/tmp/blink/blink/syscall.c")
-          t = sc.read_text()
-          pr_hook = "    case PR_SET_TSC_LINUX:\n      return SysPrctlSetTsc(m, arg2);"
-          assert pr_hook in t
-          t = t.replace(
-              pr_hook,
-              pr_hook + """
-              case 59: /* PR_SET_SYSCALL_USER_DISPATCH */
-                if (arg2 == 0) {
-                  m->sud_enabled = false;
-                  return 0;
-                }
-                if (arg2 == 1) {
-                  m->sud_enabled = true;
-                  m->sud_allow_off = (u64)arg3;
-                  m->sud_allow_len = (u64)arg4;
-                  m->sud_sel = (i64)arg5;
-                  return 0;
-                }
-                return einval();""",
-              1,
-          )
-          op_hook = "void OpSyscall(P) {\n  size_t mark;\n  u64 ax, di, si, dx, r0, r8, r9;\n  unassert(!m->nofault);"
-          assert op_hook in t
-          t = t.replace(
-              op_hook,
-              op_hook + """
-            if (m->sud_enabled &&
-                (m->ip < m->sud_allow_off ||
-                 m->ip >= m->sud_allow_off + m->sud_allow_len)) {
-              u8 sel = 1;
-              if (!m->sud_sel ||
-                  (CopyFromUserRead(m, &sel, m->sud_sel, 1) == 0 && sel != 0)) {
-                DeliverSignal(m, SIGSYS_LINUX, 2);
-                return;
-              }
-            }""",
-              1,
-          )
-          t = t.replace("emscripten_sleep(50);", "usleep(50000);")
-          t = t.replace("unassert(!pthread_sigmask(", "(void)(pthread_sigmask(")
-          sc.write_text(t)
-
-          ra = Path("/tmp/blink/blink/readansi.c")
-          ra.write_text(ra.read_text().replace("emscripten_sleep(50);", "usleep(50000);"))
-
-          bc = Path("/tmp/blink/blink/blink.c")
-          t = bc.read_text()
-          hs = "static void HandleSigs(void) {"
-          assert hs in t
-          t = t.replace(hs, hs + "\n#ifdef __EMSCRIPTEN__\n  return;\n#endif", 1)
-          ex_old = "#if defined(__EMSCRIPTEN__)\nvoid exit(int status) {\n  // main is called multiple times - don't perform cleanup\n  _exit(status);\n}\n#endif"
-          assert ex_old in t
-          t = t.replace(ex_old, "", 1)
-          bc.write_text(t)
-
-          mm = Path("/tmp/blink/blink/memorymalloc.c")
-          t = mm.read_text()
-          ab = "void *AllocateBig(size_t n, int prot, int flags, int fd, off_t off) {\n  void *p = Mmap(0, n, prot, flags, fd, off, \"big\");"
-          assert ab in t
-          t = t.replace(
-              ab,
-              "void *AllocateBig(size_t n, int prot, int flags, int fd, off_t off) {\n"
-              "#ifdef __EMSCRIPTEN__\n"
-              "  if (fd != -1 && !(flags & MAP_SHARED)) {\n"
-              "    void *p = Mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0, \"big\");\n"
-              "    if (p == MAP_FAILED) return 0;\n"
-              "    memset(p, 0, n);\n"
-              "    size_t got = 0;\n"
-              "    while (got < n) {\n"
-              "      ssize_t r = pread(fd, (char *)p + got, n - got, off + (off_t)got);\n"
-              "      if (r <= 0) break;\n"
-              "      got += (size_t)r;\n"
-              "    }\n"
-              "    return p;\n"
-              "  }\n"
-              "#endif\n"
-              "  void *p = Mmap(0, n, prot, flags, fd, off, \"big\");",
-              1,
-          )
-          t = t.replace("unassert(!Munmap(mug, real - mug + size));", "(void)Munmap(mug, real - mug + size);")
-          t = t.replace("unassert(!Munmap(p, n));", "(void)Munmap(p, n);")
-          mm.write_text(t)
-
-          cfg = Path("/tmp/blink/config.h.in").read_text()
-          for macro in (
-              "DISABLE_JIT",
-              "DISABLE_METAL",
-              "DISABLE_DISASSEMBLER",
-              "DISABLE_BACKTRACE",
-              "DISABLE_ANCILLARY",
-              "DISABLE_STRACE",
-              "HAVE_INT128",
-              "HAVE_MAP_ANONYMOUS",
-              "HAVE_MAP_SHARED",
-              "HAVE_GETENTROPY",
-              "HAVE_DEV_URANDOM",
-              "HAVE_SCHED_H",
-              "HAVE_SCHED_YIELD",
-              "HAVE_WCWIDTH",
-              "HAVE_REALPATH",
-              "HAVE_SEEKDIR",
-              "HAVE_STRCHRNUL",
-              "HAVE_VASPRINTF",
-              "HAVE_MEMCCPY",
-              "HAVE_PREADV",
-              "HAVE_MKFIFO",
-              "HAVE_FDATASYNC",
-              "HAVE_STRUCT_TIMEZONE",
-          ):
-              cfg = cfg.replace(f"// #define {macro}", f"#define {macro}")
-          Path("/tmp/blink/config.h").write_text(cfg)
-          PY
-          cd /tmp/blink
-          mkdir -p /tmp/blink/o/wasm/blink
-          SRCS=$(find blink -maxdepth 1 -name '*.c' ! -name 'blinkenlights.c' ! -name 'oneoff.c' ! -name 'compress.c' | sort)
-          printf '%s\n' $SRCS | xargs -P "$(nproc)" -I{} \
-            emcc -O3 -pthread -msimd128 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm \
-              -D_FILE_OFFSET_BITS=64 -D_DEFAULT_SOURCE -D_BSD_SOURCE -D_GNU_SOURCE \
-              -U_FORTIFY_SOURCE -iquote. \
-              -DCONFIG_ARGUMENTS='""' -DBUILD_TOOLCHAIN='"emcc"' -DBUILD_TIMESTAMP='"ci"' \
-              -DBLINK_COMMITS='"1"' -DBLINK_UNAME_V='"wasm"' -DBLINK_GITSHA='"0"' -DBUILD_MODE='"wasm"' \
-              -c {} -o /tmp/blink/o/wasm/{}.o
-          emcc -O3 -pthread -msimd128 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm \
-            -sNODERAWFS=1 -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=16 \
-            -sSTACK_SIZE=2MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB \
-            -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB \
-            -sEXIT_RUNTIME=1 -sENVIRONMENT=node,worker \
-            /tmp/blink/o/wasm/blink/*.o -o /tmp/blink/blink.js
-          ls -lh /tmp/blink/blink.js /tmp/blink/blink.wasm
-          timeout 15 node /tmp/blink/blink.js -v
-      - name: Build x86_64-linux-musl C runtime and stage Alpine sysroot
-        run: |
-          mkdir -p build
-          docker run --rm -v "$PWD:/work" -w /work alpine:3.21 sh -c \
-            "apk add --no-cache gcc musl-dev linux-headers && \
-             SRCS='runtime/aes.c runtime/pssh.c runtime/profile.c runtime/cdm.c runtime/extract.c runtime/pe_linux.c' && \
-             gcc -O3 -Iinclude -shared -fPIC -fvisibility=hidden -DVINE_BUILDING_SHARED -Wall -Wextra -o build/libvine.so \$SRCS -lpthread && \
-             gcc -O3 -Iinclude -rdynamic -Wall -Wextra -o build/vine \$SRCS cli/main.c -lpthread && \
-             gcc -O3 -Iinclude -rdynamic -Wall -Wextra -o build/test_vine \$SRCS tests/test_vine.c -lpthread && \
-             chown -R $(id -u):$(id -g) build"
-          ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64"
-          TAR=$(curl -sSL --connect-timeout 20 --max-time 180 --retry 3 "$ALPINE_URL/latest-releases.yaml" | grep -oE 'alpine-minirootfs-[0-9.]+-x86_64\.tar\.gz' | head -1)
-          mkdir -p /tmp/alpine
-          curl -sSL --connect-timeout 20 --max-time 180 --retry 3 "$ALPINE_URL/$TAR" | tar -xz -C /tmp/alpine
-      - name: Native C tests inside WebAssembly
-        env:
-          BLINK_OVERLAYS: "/tmp/alpine:"
-          VINE_NATIVE_FAULT: "1"
-        run: timeout 240 node /tmp/blink/blink.js -m ./build/test_vine --dll vendor/widevinecdm.dll
-      - name: Standalone C CLI E2E key extraction inside WebAssembly
-        env:
-          BLINK_OVERLAYS: "/tmp/alpine:"
-          VINE_NATIVE_FAULT: "1"
-        run: |
-          python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/ci -- \
-            timeout 300 node /tmp/blink/blink.js -m ./build/vine extract \
-            --dll vendor/widevinecdm.dll \
-            --pssh-file out/ci/pssh.bin \
-            --request-file out/ci/license-request.bin \
-            --license-file out/ci/license-response.bin \
-            --expect 15b2aaf906ebec6309d40f91289127b8 \
-            --out-dir out/ci
-          test -s out/ci/keys.txt
-          cat out/ci/keys.txt
-      - name: Upload run
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: run-wasm
           path: out/ci
 
   native:
@@ -504,6 +308,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Build native C runtime
         run: make CC=${{ matrix.cc }} all
       - name: Native C tests
@@ -525,6 +332,15 @@ jobs:
             --out-dir out/ci
           test -s out/ci/keys.txt
           cat out/ci/keys.txt
+      - name: Node.js binding tests (native backend)
+        env:
+          VINE_TEST_BACKEND: native
+        run: |
+          ulimit -c 0
+          node --test tests/node/binding.test.mjs
+          node bindings/node/src/cli.mjs run --backend native --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci-node
+          test -s out/ci-node/keys.txt
+          cat out/ci-node/keys.txt
       - name: Install and test thin Python binding
         run: |
           ulimit -c 0

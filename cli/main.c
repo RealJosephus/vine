@@ -200,7 +200,8 @@ static void usage(void)
             "  vine challenge [--dll PATH] (--pssh-hex HEX | --pssh-file FILE | --kid HEX) [--out FILE] [--timeout MS]\n"
             "  vine extract   [--dll PATH] (--pssh-hex HEX | --pssh-file FILE | --kid HEX)\n"
             "                 --license-file FILE [--request-file FILE] [--sample-file FILE]\n"
-            "                 [--expect HEX] [--blocks N] [--out-dir DIR] [--timeout MS]\n");
+            "                 [--expect HEX] [--blocks N] [--out-dir DIR] [--timeout MS]\n"
+            "  vine serve     [--dll PATH] [--rpc-dir DIR]\n");
 }
 
 static int cmd_info(int argc, char **argv)
@@ -487,6 +488,557 @@ static int cmd_extract(int argc, char **argv)
     return 0;
 }
 
+/* --------------------------------------------------------- JSON-RPC serve */
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} strbuf;
+
+static void sb_reserve(strbuf *sb, size_t extra)
+{
+    if (sb->len + extra + 1 <= sb->cap)
+        return;
+    size_t ncap = sb->cap ? sb->cap * 2 : 512;
+    while (ncap < sb->len + extra + 1)
+        ncap *= 2;
+    char *p = (char *)realloc(sb->data, ncap);
+    if (!p)
+        return;
+    sb->data = p;
+    sb->cap = ncap;
+}
+
+static void sb_append_n(strbuf *sb, const char *s, size_t n)
+{
+    sb_reserve(sb, n);
+    if (!sb->data)
+        return;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append(strbuf *sb, const char *s)
+{
+    sb_append_n(sb, s, strlen(s));
+}
+
+static void sb_append_json_str(strbuf *sb, const char *s)
+{
+    sb_append_n(sb, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            char esc[2] = { '\\', (char)*p };
+            sb_append_n(sb, esc, 2);
+        } else if (*p == '\n') {
+            sb_append_n(sb, "\\n", 2);
+        } else if (*p == '\r') {
+            sb_append_n(sb, "\\r", 2);
+        } else if (*p < 0x20) {
+            char u[7];
+            snprintf(u, sizeof u, "\\u%04x", *p);
+            sb_append_n(sb, u, 6);
+        } else {
+            char c = (char)*p;
+            sb_append_n(sb, &c, 1);
+        }
+    }
+    sb_append_n(sb, "\"", 1);
+}
+
+static void sb_append_hex_str(strbuf *sb, const uint8_t *buf, size_t len)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    sb_reserve(sb, len * 2 + 2);
+    if (!sb->data)
+        return;
+    sb->data[sb->len++] = '"';
+    for (size_t i = 0; i < len; i++) {
+        sb->data[sb->len++] = k_hex[buf[i] >> 4];
+        sb->data[sb->len++] = k_hex[buf[i] & 0x0f];
+    }
+    sb->data[sb->len++] = '"';
+    sb->data[sb->len] = '\0';
+}
+
+/* Locate the value start for a top-level key in a flat JSON object. */
+static const char *json_find_val(const char *json, const char *key)
+{
+    size_t klen = strlen(key);
+    const char *p = json;
+    while (*p && *p != '{')
+        p++;
+    if (*p != '{')
+        return NULL;
+    p++;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ','))
+            p++;
+        if (*p == '}' || !*p)
+            return NULL;
+        if (*p != '"')
+            return NULL;
+        p++;
+        const char *ks = p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1])
+                p++;
+            p++;
+        }
+        size_t cur_len = (size_t)(p - ks);
+        if (*p == '"')
+            p++;
+        while (*p && isspace((unsigned char)*p))
+            p++;
+        if (*p != ':')
+            return NULL;
+        p++;
+        while (*p && isspace((unsigned char)*p))
+            p++;
+        if (cur_len == klen && memcmp(ks, key, klen) == 0)
+            return p;
+        /* Skip value */
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1])
+                    p++;
+                p++;
+            }
+            if (*p == '"')
+                p++;
+        } else if (*p == '{' || *p == '[') {
+            int depth = 1;
+            p++;
+            while (*p && depth > 0) {
+                if (*p == '"') {
+                    p++;
+                    while (*p && *p != '"') {
+                        if (*p == '\\' && p[1]) p++;
+                        p++;
+                    }
+                    if (*p == '"') p++;
+                } else {
+                    if (*p == '{' || *p == '[') depth++;
+                    else if (*p == '}' || *p == ']') depth--;
+                    p++;
+                }
+            }
+        } else {
+            while (*p && *p != ',' && *p != '}' && !isspace((unsigned char)*p))
+                p++;
+        }
+    }
+    return NULL;
+}
+
+static int json_get_u64(const char *json, const char *key, uint64_t *out)
+{
+    const char *v = json_find_val(json, key);
+    if (!v || !isdigit((unsigned char)*v))
+        return 0;
+    *out = (uint64_t)strtoull(v, NULL, 10);
+    return 1;
+}
+
+static int json_get_str(const char *json, const char *key, char *out, size_t cap)
+{
+    const char *v = json_find_val(json, key);
+    if (!v || *v != '"')
+        return 0;
+    v++;
+    size_t n = 0;
+    while (*v && *v != '"') {
+        if (*v == '\\' && v[1])
+            v++;
+        if (n + 1 < cap)
+            out[n++] = *v;
+        v++;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static uint8_t *json_get_hex(const char *json, const char *key, size_t *out_len)
+{
+    const char *v = json_find_val(json, key);
+    if (!v || *v != '"')
+        return NULL;
+    v++;
+    const char *end = v;
+    while (*end && *end != '"')
+        end++;
+    size_t slen = (size_t)(end - v);
+    uint8_t *buf = (uint8_t *)malloc(slen / 2 + 1);
+    if (!buf)
+        return NULL;
+    size_t k = 0;
+    int hi = -1;
+    for (const char *p = v; p < end; p++) {
+        if (isspace((unsigned char)*p) || *p == '-' || *p == ':')
+            continue;
+        int d = hex_val(*p);
+        if (d < 0) {
+            free(buf);
+            return NULL;
+        }
+        if (hi < 0) {
+            hi = d;
+        } else {
+            buf[k++] = (uint8_t)((hi << 4) | d);
+            hi = -1;
+        }
+    }
+    if (hi >= 0) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = k;
+    return buf;
+}
+
+static char *read_stdin_line(void)
+{
+    size_t cap = 4096, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf)
+        return NULL;
+    for (;;) {
+        char ch = 0;
+#if defined(_WIN32)
+        int c = fgetc(stdin);
+        if (c == EOF) {
+            if (len == 0) {
+                free(buf);
+                return NULL;
+            }
+            break;
+        }
+        ch = (char)c;
+#else
+        ssize_t r = read(0, &ch, 1);
+        if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                cli_sleep_ms(5u);
+                continue;
+            }
+            free(buf);
+            return NULL;
+        }
+        if (r == 0) {
+            if (len == 0) {
+                free(buf);
+                return NULL;
+            }
+            break;
+        }
+#endif
+        if (ch == '\n')
+            break;
+        if (ch == '\r')
+            continue;
+        if (len + 2 >= cap) {
+            if (cap >= 4u * 1024u * 1024u) {
+                free(buf);
+                return NULL;
+            }
+            cap *= 2;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+        }
+        buf[len++] = ch;
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+static void rpc_send_frame(const char *rpc_dir, uint64_t seq, const strbuf *sb)
+{
+    if (rpc_dir) {
+        char path[1024];
+        if (seq == 0)
+            snprintf(path, sizeof path, "%s/ready.json", rpc_dir);
+        else
+            snprintf(path, sizeof path, "%s/res-%llu.json", rpc_dir, (unsigned long long)seq);
+        write_file_atomic(path, (const uint8_t *)sb->data, sb->len);
+    } else {
+        fwrite(sb->data, 1, sb->len, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+    }
+}
+
+static char *rpc_recv_frame(const char *rpc_dir, uint64_t seq)
+{
+    if (!rpc_dir)
+        return read_stdin_line();
+
+    char path[1024];
+    snprintf(path, sizeof path, "%s/req-%llu.json", rpc_dir, (unsigned long long)seq);
+    for (;;) {
+        struct stat st;
+        if (stat(path, &st) == 0 && st.st_size > 0) {
+            size_t len = 0;
+            uint8_t *data = read_file_all(path, &len);
+            if (data && len > 0) {
+                remove(path);
+                return (char *)data;
+            }
+            free(data);
+        }
+        cli_sleep_ms(5u);
+    }
+}
+
+static void sb_append_err(strbuf *sb, uint64_t id, int code, const char *msg)
+{
+    char hdr[96];
+    snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":false,\"code\":%d,\"error\":",
+             (unsigned long long)id, code);
+    sb_append(sb, hdr);
+    sb_append_json_str(sb, msg && *msg ? msg : "error");
+    sb_append(sb, "}");
+}
+
+static int cmd_serve(int argc, char **argv)
+{
+    const char *dll = "vendor/widevinecdm.dll";
+    const char *rpc_dir = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc) dll = argv[++i];
+        else if (strcmp(argv[i], "--rpc-dir") == 0 && i + 1 < argc) rpc_dir = argv[++i];
+    }
+
+    if (rpc_dir) {
+        char probe[1024];
+        snprintf(probe, sizeof probe, "%s/ready.json", rpc_dir);
+        ensure_parent_dir(probe);
+    }
+
+    vine_cdm *cdm = NULL;
+    int rc = vine_open(dll, NULL, &cdm);
+    if (rc != VINE_OK) {
+        strbuf sb = {0};
+        sb_append(&sb, "{\"event\":\"error\",\"code\":");
+        char num[32];
+        snprintf(num, sizeof num, "%d", rc);
+        sb_append(&sb, num);
+        sb_append(&sb, ",\"error\":");
+        sb_append_json_str(&sb, vine_last_error());
+        sb_append(&sb, "}");
+        rpc_send_frame(rpc_dir, 0, &sb);
+        free(sb.data);
+        return 1;
+    }
+
+    {
+        strbuf sb = {0};
+        char base_s[32];
+        snprintf(base_s, sizeof base_s, "0x%llx", (unsigned long long)vine_cdm_base(cdm));
+        sb_append(&sb, "{\"event\":\"ready\",\"host\":");
+        sb_append_json_str(&sb, vine_host_name());
+        sb_append(&sb, ",\"version\":");
+        sb_append_json_str(&sb, vine_cdm_version(cdm));
+        sb_append(&sb, ",\"base\":");
+        sb_append_json_str(&sb, base_s);
+        sb_append(&sb, "}");
+        rpc_send_frame(rpc_dir, 0, &sb);
+        free(sb.data);
+    }
+
+    enum { MAX_SESS = 64 };
+    vine_session *sessions[MAX_SESS];
+    memset(sessions, 0, sizeof sessions);
+
+    uint64_t seq = 0;
+    for (;;) {
+        seq++;
+        char *line = rpc_recv_frame(rpc_dir, seq);
+        if (!line)
+            break;
+
+        uint64_t id = seq;
+        json_get_u64(line, "id", &id);
+        char cmd[64] = {0};
+        json_get_str(line, "cmd", cmd, sizeof cmd);
+
+        strbuf sb = {0};
+        char hdr[96];
+
+        if (strcmp(cmd, "info") == 0) {
+            char base_s[32];
+            snprintf(base_s, sizeof base_s, "0x%llx", (unsigned long long)vine_cdm_base(cdm));
+            snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true,\"host\":", (unsigned long long)id);
+            sb_append(&sb, hdr);
+            sb_append_json_str(&sb, vine_host_name());
+            sb_append(&sb, ",\"version\":");
+            sb_append_json_str(&sb, vine_cdm_version(cdm));
+            sb_append(&sb, ",\"base\":");
+            sb_append_json_str(&sb, base_s);
+            sb_append(&sb, "}");
+        } else if (strcmp(cmd, "aes_self_test") == 0) {
+            int ok = vine_aes_self_test();
+            snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true,\"passed\":%s}",
+                     (unsigned long long)id, ok ? "true" : "false");
+            sb_append(&sb, hdr);
+        } else if (strcmp(cmd, "session_open") == 0) {
+            int slot = -1;
+            for (int i = 0; i < MAX_SESS; i++) {
+                if (!sessions[i]) { slot = i; break; }
+            }
+            if (slot < 0) {
+                sb_append_err(&sb, id, VINE_ERR_NOMEM, "too many open sessions");
+            } else {
+                rc = vine_session_open(cdm, &sessions[slot]);
+                if (rc != VINE_OK) {
+                    sb_append_err(&sb, id, rc, vine_last_error());
+                } else {
+                    snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true,\"session\":%d}",
+                             (unsigned long long)id, slot + 1);
+                    sb_append(&sb, hdr);
+                }
+            }
+        } else if (strcmp(cmd, "session_close") == 0) {
+            uint64_t sid = 0;
+            if (!json_get_u64(line, "session", &sid) || sid < 1 || sid > MAX_SESS || !sessions[sid - 1]) {
+                sb_append_err(&sb, id, VINE_ERR_INVALID, "invalid session handle");
+            } else {
+                vine_session_close(sessions[sid - 1]);
+                sessions[sid - 1] = NULL;
+                snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true}", (unsigned long long)id);
+                sb_append(&sb, hdr);
+            }
+        } else if (strcmp(cmd, "challenge") == 0) {
+            uint64_t sid = 0, timeout_ms = 60000;
+            json_get_u64(line, "timeout", &timeout_ms);
+            size_t pssh_len = 0;
+            uint8_t *pssh = json_get_hex(line, "pssh", &pssh_len);
+            if (!json_get_u64(line, "session", &sid) || sid < 1 || sid > MAX_SESS ||
+                !sessions[sid - 1] || !pssh || pssh_len == 0) {
+                sb_append_err(&sb, id, VINE_ERR_INVALID, "invalid session or pssh");
+            } else {
+                uint8_t *chal = NULL;
+                size_t chal_len = 0;
+                rc = vine_session_challenge(sessions[sid - 1], pssh, pssh_len,
+                                            (uint32_t)timeout_ms, &chal, &chal_len);
+                if (rc != VINE_OK) {
+                    sb_append_err(&sb, id, rc, vine_last_error());
+                } else {
+                    snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true,\"challenge\":",
+                             (unsigned long long)id);
+                    sb_append(&sb, hdr);
+                    sb_append_hex_str(&sb, chal, chal_len);
+                    sb_append(&sb, "}");
+                    vine_free(chal);
+                }
+            }
+            free(pssh);
+        } else if (strcmp(cmd, "update") == 0) {
+            uint64_t sid = 0, timeout_ms = 60000;
+            json_get_u64(line, "timeout", &timeout_ms);
+            size_t lic_len = 0;
+            uint8_t *lic = json_get_hex(line, "license", &lic_len);
+            if (!json_get_u64(line, "session", &sid) || sid < 1 || sid > MAX_SESS ||
+                !sessions[sid - 1] || !lic || lic_len == 0) {
+                sb_append_err(&sb, id, VINE_ERR_INVALID, "invalid session or license");
+            } else {
+                rc = vine_session_update(sessions[sid - 1], lic, lic_len, (uint32_t)timeout_ms);
+                if (rc != VINE_OK) {
+                    sb_append_err(&sb, id, rc, vine_last_error());
+                } else {
+                    snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true,\"keys\":[",
+                             (unsigned long long)id);
+                    sb_append(&sb, hdr);
+                    size_t n = vine_session_key_count(sessions[sid - 1]);
+                    for (size_t i = 0; i < n; i++) {
+                        vine_key_info ki;
+                        if (vine_session_key_info(sessions[sid - 1], i, &ki) == VINE_OK) {
+                            if (i > 0) sb_append(&sb, ",");
+                            sb_append(&sb, "{\"kid\":");
+                            sb_append_hex_str(&sb, ki.kid, 16);
+                            char kb[64];
+                            snprintf(kb, sizeof kb, ",\"status\":%u,\"systemCode\":%u}",
+                                     ki.status, ki.system_code);
+                            sb_append(&sb, kb);
+                        }
+                    }
+                    sb_append(&sb, "]}");
+                }
+            }
+            free(lic);
+        } else if (strcmp(cmd, "extract") == 0) {
+            uint64_t sid = 0, blocks = 0, min_votes = 0;
+            json_get_u64(line, "blocks", &blocks);
+            json_get_u64(line, "minVotes", &min_votes);
+            size_t kid_len = 0, sample_len = 0;
+            uint8_t *kid = json_get_hex(line, "kid", &kid_len);
+            uint8_t *sample = json_get_hex(line, "sample", &sample_len);
+            if (!json_get_u64(line, "session", &sid) || sid < 1 || sid > MAX_SESS ||
+                !sessions[sid - 1] || (kid && kid_len != 16)) {
+                sb_append_err(&sb, id, VINE_ERR_INVALID, "invalid session or kid");
+            } else {
+                vine_extract_opts opts;
+                memset(&opts, 0, sizeof opts);
+                opts.blocks = (uint32_t)blocks;
+                opts.min_votes = (uint32_t)min_votes;
+                vine_key res;
+                uint64_t t0 = cli_now_ms();
+                rc = vine_session_extract_key(sessions[sid - 1], kid, sample, sample_len, &opts, &res);
+                uint64_t ext_ms = cli_now_ms() - t0;
+                if (rc != VINE_OK) {
+                    sb_append_err(&sb, id, rc, vine_last_error());
+                } else {
+                    snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true,\"kid\":",
+                             (unsigned long long)id);
+                    sb_append(&sb, hdr);
+                    sb_append_hex_str(&sb, res.kid, 16);
+                    sb_append(&sb, ",\"key\":");
+                    sb_append_hex_str(&sb, res.key, 16);
+                    sb_append(&sb, ",\"k10\":");
+                    sb_append_hex_str(&sb, res.k10, 16);
+                    char stats[256];
+                    snprintf(stats, sizeof stats,
+                             ",\"keyStatus\":%u,\"verifyOk\":%u,\"verifyBad\":%u,"
+                             "\"coreCalls\":%u,\"stepsUsed\":%u,\"blocksUsed\":%u,"
+                             "\"votes\":%u,\"extractMs\":%llu}",
+                             res.key_status, res.verify_ok, res.verify_bad,
+                             res.core_calls, res.steps_used, res.blocks_used,
+                             res.votes, (unsigned long long)ext_ms);
+                    sb_append(&sb, stats);
+                }
+            }
+            free(kid);
+            free(sample);
+        } else if (strcmp(cmd, "close") == 0) {
+            snprintf(hdr, sizeof hdr, "{\"id\":%llu,\"ok\":true}", (unsigned long long)id);
+            sb_append(&sb, hdr);
+            rpc_send_frame(rpc_dir, seq, &sb);
+            free(sb.data);
+            free(line);
+            break;
+        } else {
+            sb_append_err(&sb, id, VINE_ERR_INVALID, "unknown command");
+        }
+
+        rpc_send_frame(rpc_dir, seq, &sb);
+        free(sb.data);
+        free(line);
+    }
+
+    for (int i = 0; i < MAX_SESS; i++) {
+        if (sessions[i])
+            vine_session_close(sessions[i]);
+    }
+    vine_close(cdm);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -504,6 +1056,8 @@ int main(int argc, char **argv)
         return cmd_challenge(argc - 2, argv + 2);
     if (strcmp(argv[1], "extract") == 0)
         return cmd_extract(argc - 2, argv + 2);
+    if (strcmp(argv[1], "serve") == 0)
+        return cmd_serve(argc - 2, argv + 2);
     usage();
     return 2;
 }

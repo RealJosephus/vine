@@ -644,7 +644,7 @@ int vine_open(const char *dll_path, const vine_profile *profile, vine_cdm **out)
     typedef void (VINE_MSA *init_fn)(void *, int, int, int);
     ((init_fn)cdm->host.cdm_vtbl[0])(inst, 1, 0, 0);
 
-    pump_until(&cdm->host, 5000u, done_initialized, NULL);
+    pump_until(&cdm->host, 30000u, done_initialized, NULL);
     if (cdm->host.initialized <= 0) {
         vine_close(cdm);
         vine_set_error("CDM Initialize did not report success");

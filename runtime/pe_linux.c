@@ -82,6 +82,9 @@ static u64 g_exe_base;
 
 static void load_syms(void)
 {
+#ifdef VINE_NO_DLADDR
+    return;
+#else
     Dl_info info;
     if (dladdr((void *)(uintptr_t)&load_syms, &info))
         g_exe_base = (u64)(uintptr_t)info.dli_fbase;
@@ -128,6 +131,7 @@ static void load_syms(void)
         }
         g_syms[j + 1] = v;
     }
+#endif
 }
 
 static const char *sym_name(u64 addr, u64 *off)
@@ -2201,11 +2205,29 @@ static MSA int s_GetTimeFormatW(u32 lcid, u32 flags, const void *st, const u16 *
     return 9;
 }
 
+#ifndef SYS_getrandom
+#define SYS_getrandom 318
+#endif
+
 static MSA int s_ProcessPrng(u8 *buf, u64 len)
 {
+    u64 done = 0;
+    while (done < len) {
+        long r = syscall(SYS_getrandom, buf + done, (size_t)(len - done), 0);
+        if (r > 0) {
+            done += (u64)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (done == len)
+        return 1;
+
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
-        u64 done = 0;
+        done = 0;
         while (done < len) {
             ssize_t n = read(fd, buf + done, (size_t)(len - done));
             if (n <= 0)

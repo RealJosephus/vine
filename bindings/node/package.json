@@ -1,0 +1,31 @@
+{
+  "name": "vine",
+  "version": "2.0.0",
+  "description": "Cross-platform Node.js / WebAssembly binding for the vine Widevine runtime",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./aes": "./src/aes.mjs",
+    "./pssh": "./src/pssh.mjs",
+    "./license": "./src/license.mjs",
+    "./vector": "./src/vector.mjs"
+  },
+  "types": "./src/index.d.ts",
+  "bin": {
+    "vine": "./src/cli.mjs"
+  },
+  "files": [
+    "src/",
+    "runtime/"
+  ],
+  "scripts": {
+    "test": "node --test ../../tests/node/binding.test.mjs"
+  }
+}

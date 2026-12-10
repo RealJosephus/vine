@@ -25,7 +25,7 @@ endif
 
 ALL_SRCS := $(CORE_SRCS) $(PLAT_SRC)
 
-.PHONY: all clean shared cli test
+.PHONY: all clean shared cli static-cli test
 
 all: shared cli test
 
@@ -41,6 +41,9 @@ cli: $(CLI_BIN)
 
 $(CLI_BIN): $(ALL_SRCS) cli/main.c include/vine.h runtime/vine_internal.h | $(OUT)
 	$(CC) $(CFLAGS) $(STFLAGS) -o $@ $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
+
+static-cli: $(ALL_SRCS) cli/main.c include/vine.h runtime/vine_internal.h | $(OUT)
+	$(CC) $(CFLAGS) -static -DVINE_STATIC -DVINE_NO_DLADDR -o $(OUT)/vine-x86_64-musl $(ALL_SRCS) cli/main.c $(LDFLAGS) $(LDLIBS)
 
 test: $(TEST_BIN)
 
