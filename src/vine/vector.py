@@ -20,7 +20,8 @@ def _decode_init_data(text: str) -> bytes:
 def load(path: str) -> dict:
     if os.path.isdir(path):
         path = os.path.join(path, "vector.json")
-    raw = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
     raw.setdefault("dir", os.path.dirname(os.path.abspath(path)))
     kid = raw.get("kidHex") or raw.get("kid", "").replace("-", "")
     if not kid:

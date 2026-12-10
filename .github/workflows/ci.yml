@@ -10,7 +10,7 @@ on:
         description: which platform to run
         type: choice
         default: all
-        options: [all, windows, wine, macos, native]
+        options: [all, windows, wine, macos, native, alpine, distros, linux-arm64]
 
 jobs:
   windows:
@@ -23,6 +23,8 @@ jobs:
         include:
           - os: windows-latest
             python: "3.13"
+          - os: windows-2022
+            python: "3.13"
           - os: windows-11-arm
             python: "3.13"
     steps:
@@ -33,8 +35,8 @@ jobs:
           architecture: x64
       - name: Install
         run: python -m pip install -e ".[test]"
-      - name: Session against the CDM
-        run: python -m pytest -m cdm -v --junitxml=junit.xml
+      - name: Full test suite (unit + live CDM)
+        run: python -m pytest -v --junitxml=junit.xml
       - name: Session from the command line
         run: python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
       - name: Show the key
@@ -87,11 +89,11 @@ jobs:
           wine py/python.exe get-pip.py
           wine py/python.exe -m pip install --quiet pytest
           cp -r src/vine py/
-      - name: Session against the CDM
+      - name: Full test suite (unit + live CDM)
         env:
           WINEDEBUG: "-all"
         run: |
-          setarch $(uname -m) -R wine py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
+          setarch $(uname -m) -R wine py/python.exe -m pytest -v -s -p no:faulthandler --junitxml=junit.xml
           test -s junit.xml
       - name: Session from the command line
         env:
@@ -115,64 +117,125 @@ jobs:
           path: out/ci
 
   macos:
-    name: macos (${{ matrix.os }})
+    name: macos (${{ matrix.os }}, blink+SUD)
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
     runs-on: ${{ matrix.os }}
     continue-on-error: true
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-26-intel
           - os: macos-26
-    env:
-      WINEDEBUG: "-all"
-      WINEDLLOVERRIDES: "mscoree,mshtml="
-      WINEPREFIX: ${{ github.workspace }}/.wine
     steps:
       - uses: actions/checkout@v4
-      - name: Rosetta
-        if: runner.arch == 'ARM64'
-        run: sudo softwareupdate --install-rosetta --agree-to-license
-      - name: Install Wine
+      - name: Build blink with PR_SET_SYSCALL_USER_DISPATCH
         run: |
-          curl -sSL -o /tmp/wine.tar.xz \
-            "https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.23/wine-devel-11.23-macos-x64.tar.xz"
-          mkdir -p wine
-          tar -xf /tmp/wine.tar.xz -C wine
-          xattr -cr wine 2>/dev/null || true
-          WINE=$(find "$PWD/wine" -path "*/bin/wine" -type f -perm -111 | head -1)
-          if [ -z "$WINE" ]; then
-            find "$PWD/wine" -maxdepth 5 -ls
-            exit 1
-          fi
-          echo "WINE=$WINE" >> "$GITHUB_ENV"
-          echo "$(dirname "$WINE")" >> "$GITHUB_PATH"
-          "$WINE" --version
-      - name: Windows Python
+          git clone --depth 1 https://github.com/jart/blink.git /tmp/blink
+          python3 - <<'PY'
+          from pathlib import Path
+
+          mh = Path("/tmp/blink/blink/machine.h")
+          t = mh.read_text()
+          assert "bool traprdtsc;" in t
+          t = t.replace(
+              "bool traprdtsc;",
+              "bool traprdtsc;\n  bool sud_enabled;\n  u64 sud_allow_off;\n  u64 sud_allow_len;\n  i64 sud_sel;",
+              1,
+          )
+          mh.write_text(t)
+
+          sc = Path("/tmp/blink/blink/syscall.c")
+          t = sc.read_text()
+          pr_hook = "    case PR_SET_TSC_LINUX:\n      return SysPrctlSetTsc(m, arg2);"
+          assert pr_hook in t
+          t = t.replace(
+              pr_hook,
+              pr_hook + """
+              case 59: /* PR_SET_SYSCALL_USER_DISPATCH */
+                if (arg2 == 0) {
+                  m->sud_enabled = false;
+                  return 0;
+                }
+                if (arg2 == 1) {
+                  m->sud_enabled = true;
+                  m->sud_allow_off = (u64)arg3;
+                  m->sud_allow_len = (u64)arg4;
+                  m->sud_sel = (i64)arg5;
+                  return 0;
+                }
+                return einval();""",
+              1,
+          )
+          op_hook = "void OpSyscall(P) {\n  size_t mark;\n  u64 ax, di, si, dx, r0, r8, r9;\n  unassert(!m->nofault);"
+          assert op_hook in t
+          t = t.replace(
+              op_hook,
+              op_hook + """
+            if (m->sud_enabled &&
+                (m->ip < m->sud_allow_off ||
+                 m->ip >= m->sud_allow_off + m->sud_allow_len)) {
+              u8 sel = 1;
+              if (!m->sud_sel ||
+                  (CopyFromUserRead(m, &sel, m->sud_sel, 1) == 0 && sel != 0)) {
+                DeliverSignal(m, SIGSYS_LINUX, 2);
+                return;
+              }
+            }""",
+              1,
+          )
+          sc.write_text(t)
+          PY
+          cd /tmp/blink
+          brew install make
+          ./configure
+          gmake -j"$(sysctl -n hw.ncpu)" o//blink/blink
+          /tmp/blink/o//blink/blink -v
+      - name: Cross-build x86_64-linux-musl loader with Zig
         run: |
-          curl -sSL -o python.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
-          mkdir -p py
-          unzip -q python.zip -d py
-          printf 'python311.zip\n.\nLib\\site-packages\nimport site\n' > py/python311._pth
-          curl -sSL -o get-pip.py https://bootstrap.pypa.io/get-pip.py
-          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe get-pip.py
-          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe -m pip install --quiet pytest
-          cp -r src/vine py/
-      - name: Session against the CDM
+          ZIG_URL=$(python3 -c 'import json,platform,urllib.request; idx=json.load(urllib.request.urlopen("https://ziglang.org/download/index.json")); k=("aarch64" if platform.machine()=="arm64" else "x86_64")+"-macos"; print(next(v[k]["tarball"] for ver,v in idx.items() if ver!="master" and k in v))')
+          mkdir -p /tmp/zig
+          curl -sSL "$ZIG_URL" | tar -xJ --strip-components=1 -C /tmp/zig
+          /tmp/zig/zig cc -target x86_64-linux-musl -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
+          /tmp/zig/zig cc -target x86_64-linux-musl -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
+      - name: Prepare Alpine x86_64 musl runtime and standalone Python
         run: |
-          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
-          test -s junit.xml
-      - name: Diagnose macOS failure
-        if: failure()
+          ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64"
+          TAR=$(curl -sSL "$ALPINE_URL/latest-releases.yaml" | grep -oE 'alpine-minirootfs-[0-9.]+-x86_64\.tar\.gz' | head -1)
+          mkdir -p /tmp/alpine
+          curl -sSL "$ALPINE_URL/$TAR" | tar -xz -C /tmp/alpine
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install cpython-3.13-linux-x86_64-musl
+          PYX64=$(find "$HOME/.local/share/uv/python" -path "*/bin/python3.13" -type f | head -1)
+          test -n "$PYX64"
+          echo "PYX64=$PYX64" >> "$GITHUB_ENV"
+          uv pip install --python "$(which python3)" --target "$PWD/.pydeps" pytest
+      - name: Standalone challenge check under blink
+        run: |
+          mkdir -p out
+          BLINK_OVERLAYS="/tmp/alpine:" /tmp/blink/o//blink/blink -m ./vine-native vendor/widevinecdm.dll
+          test -s out/native-message.bin
+      - name: Full test suite (unit + live CDM) on macOS
         env:
-          WINEDEBUG: "err+all,+seh"
+          BLINK_OVERLAYS: "/tmp/alpine:"
+          PYTHONPATH: "${{ github.workspace }}/src:${{ github.workspace }}/.pydeps"
+          SSL_CERT_FILE: "/etc/ssl/cert.pem"
+          VINE_NATIVE_FAULT: "1"
         run: |
-          perl -e 'alarm 60; exec @ARGV' -- "$WINE" py/python.exe -m vine info --dll vendor/widevinecdm.dll 2>&1 | tail -80 || true
-          perl -e 'alarm 60; exec @ARGV' -- "$WINE" py/python.exe -m vine challenge --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/diag 2>&1 | tail -120 || true
-      - name: Session from the command line
+          /tmp/blink/o//blink/blink -m "$PYX64" -m pytest -v -s --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line on macOS
+        env:
+          BLINK_OVERLAYS: "/tmp/alpine:"
+          PYTHONPATH: "${{ github.workspace }}/src:${{ github.workspace }}/.pydeps"
+          SSL_CERT_FILE: "/etc/ssl/cert.pem"
+          VINE_NATIVE_FAULT: "1"
         run: |
-          perl -e 'alarm 180; exec @ARGV' -- "$WINE" py/python.exe -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          /tmp/blink/o//blink/blink -m "$PYX64" -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
           test -s out/ci/keys.txt
       - name: Show the key
         run: cat out/ci/keys.txt
@@ -190,9 +253,19 @@ jobs:
           path: out/ci
 
   native:
-    name: native (linux x64, no wine)
+    name: native (${{ matrix.os }}, ${{ matrix.cc }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'native'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+          - os: ubuntu-latest
+            cc: clang
+          - os: ubuntu-24.04
+            cc: gcc
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -200,22 +273,25 @@ jobs:
           python-version: "3.13"
       - name: Build native loader
         run: |
-          gcc -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
-          gcc -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
+          ${{ matrix.cc }} -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
+          ${{ matrix.cc }} -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
       - name: Standalone challenge check
         run: |
+          ulimit -c 0
           mkdir -p out
-          timeout 120 ./vine-native vendor/widevinecdm.dll
+          timeout 120 env VINE_NT=1 ./vine-native vendor/widevinecdm.dll
           test -s out/native-message.bin
       - name: Install Python package
         run: python -m pip install -e ".[test]"
       - name: Full test suite (unit + live CDM)
         run: |
-          timeout 180 python -m pytest -v -s --junitxml=junit.xml
+          ulimit -c 0
+          timeout 180 env VINE_NATIVE_FAULT=1 python -m pytest -v -s --junitxml=junit.xml
           test -s junit.xml
       - name: Session from the command line
         run: |
-          timeout 180 python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          ulimit -c 0
+          timeout 180 env VINE_NATIVE_FAULT=1 python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
           test -s out/ci/keys.txt
       - name: Show the key
         run: cat out/ci/keys.txt
@@ -226,11 +302,186 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-native-linux-x64
+          name: junit-native-${{ matrix.os }}-${{ matrix.cc }}
           path: junit.xml
       - name: Upload run
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-native-linux-x64
+          name: run-native-${{ matrix.os }}-${{ matrix.cc }}
+          path: out
+
+  distros:
+    name: native (${{ matrix.name }})
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'distros'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian-bookworm
+            image: debian:bookworm-slim
+            setup: apt-get update -qq && apt-get install -y -qq gcc libc6-dev python3 python3-pytest ca-certificates
+          - name: fedora-41
+            image: fedora:41
+            setup: dnf install -y -q gcc python3 python3-pytest ca-certificates
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and Python
+        run: ${{ matrix.setup }}
+      - name: Build native loader
+        run: |
+          gcc -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
+          gcc -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
+      - name: Standalone challenge check
+        run: |
+          ulimit -c 0
+          mkdir -p out
+          timeout 120 ./vine-native vendor/widevinecdm.dll
+          test -s out/native-message.bin
+      - name: Full test suite (unit + live CDM)
+        env:
+          PYTHONPATH: "${{ github.workspace }}/src"
+          VINE_NATIVE_FAULT: "1"
+        run: |
+          ulimit -c 0
+          timeout 180 python3 -m pytest -v -s --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line
+        env:
+          PYTHONPATH: "${{ github.workspace }}/src"
+          VINE_NATIVE_FAULT: "1"
+        run: |
+          ulimit -c 0
+          timeout 180 python3 -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          test -s out/ci/keys.txt
+      - name: Show the key
+        run: cat out/ci/keys.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.name }}
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.name }}
+          path: out
+
+  alpine:
+    name: native (alpine-3.21, musl)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'alpine'
+    runs-on: ubuntu-latest
+    container: alpine:3.21
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and Python
+        run: |
+          apk add --no-cache gcc musl-dev linux-headers python3 py3-pytest ca-certificates
+      - name: Build native loader (musl)
+        run: |
+          gcc -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
+          gcc -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
+      - name: Standalone challenge check
+        run: |
+          ulimit -c 0
+          mkdir -p out
+          timeout 120 ./vine-native vendor/widevinecdm.dll
+          test -s out/native-message.bin
+      - name: Full test suite (unit + live CDM, musl)
+        env:
+          PYTHONPATH: "${{ github.workspace }}/src"
+          VINE_NATIVE_FAULT: "1"
+        run: |
+          ulimit -c 0
+          timeout 180 python3 -m pytest -v -s --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line (musl)
+        env:
+          PYTHONPATH: "${{ github.workspace }}/src"
+          VINE_NATIVE_FAULT: "1"
+        run: |
+          ulimit -c 0
+          timeout 180 python3 -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          test -s out/ci/keys.txt
+      - name: Show the key
+        run: cat out/ci/keys.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-alpine-musl
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-alpine-musl
+          path: out
+
+  linux-arm64:
+    name: native (ubuntu-24.04-arm, box64)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux-arm64'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install x86_64 cross-compiler and box64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-x86-64-linux-gnu
+          sudo mkdir -p /usr/share/keyrings
+          curl -sSL "https://pi-apps-coders.github.io/box64-debs/KEY.gpg" | sudo gpg --dearmor -o /usr/share/keyrings/box64-archive-keyring.gpg
+          printf 'Types: deb\nURIs: https://Pi-Apps-Coders.github.io/box64-debs/debian\nSuites: ./\nSigned-By: /usr/share/keyrings/box64-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/box64.sources >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq box64-generic-arm
+          box64 --version
+      - name: Cross-build native loader (x86_64)
+        run: |
+          x86_64-linux-gnu-gcc -O2 -g -rdynamic -Wall -Wextra -o vine-native native/vine.c -lpthread
+          x86_64-linux-gnu-gcc -O2 -g -shared -fPIC -DVINE_SHARED -Wall -Wextra -o native/libvine_native.so native/vine.c -lpthread
+      - name: Standalone challenge check under box64
+        run: |
+          ulimit -c 0
+          mkdir -p out
+          timeout 120 env BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 ./vine-native vendor/widevinecdm.dll
+          test -s out/native-message.bin
+      - name: Install standalone x86_64 Python via uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install cpython-3.13-linux-x86_64-gnu
+          PYX64_BASE=$(find "$HOME/.local/share/uv/python" -path "*/bin/python3.13" -type f | head -1)
+          test -n "$PYX64_BASE"
+          env BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 "$PYX64_BASE" --version
+          env BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 "$PYX64_BASE" -m venv .venv-x64
+          PYX64="$PWD/.venv-x64/bin/python"
+          echo "PYX64=$PYX64" >> "$GITHUB_ENV"
+          env BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 "$PYX64" -m pip install --quiet -e ".[test]"
+      - name: Full test suite (unit + live CDM) on Linux ARM64
+        run: |
+          ulimit -c 0
+          timeout 300 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 "$PYX64" -m pytest -v -s --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line on Linux ARM64
+        run: |
+          ulimit -c 0
+          timeout 300 env VINE_NATIVE_FAULT=1 BOX64_LD_LIBRARY_PATH=/usr/x86_64-linux-gnu/lib box64 "$PYX64" -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          test -s out/ci/keys.txt
+      - name: Show the key
+        run: cat out/ci/keys.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-linux-arm64
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-linux-arm64
           path: out

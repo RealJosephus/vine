@@ -81,7 +81,7 @@ def _find_or_build_native() -> str | None:
         if os.path.isfile(path):
             return path
     src = os.path.join(repo, "native", "vine.c")
-    cc = shutil.which("gcc") or shutil.which("cc")
+    cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
     if os.path.isfile(src) and cc:
         out = os.path.join(repo, "native", "libvine_native.so")
         try:
@@ -129,6 +129,8 @@ def _native():
     lib.vine_protect_rw.restype = c_int
     lib.vine_alloc_exec.argtypes = [c_void_p, c_uint64]
     lib.vine_alloc_exec.restype = c_uint64
+    lib.vine_regions.argtypes = [POINTER(c_uint64), c_int]
+    lib.vine_regions.restype = c_int
     _nat = lib
     return _nat
 
@@ -162,6 +164,8 @@ def _kernel():
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.LoadLibraryW.argtypes = [ctypes.c_wchar_p]
         k.LoadLibraryW.restype = c_void_p
+        k.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        k.GetModuleHandleW.restype = c_void_p
         k.GetProcAddress.argtypes = [c_void_p, ctypes.c_char_p]
         k.GetProcAddress.restype = c_void_p
         k.VirtualQuery.argtypes = [c_void_p, c_void_p, c_size_t]
@@ -211,18 +215,39 @@ def call_core(entry: int, a1: int, a2: int, a3: int, a4: int, a5: int, tbl: int)
 
 def _parse_proc_maps() -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    with open("/proc/self/maps", "r", encoding="ascii", errors="replace") as fh:
-        for line in fh:
-            parts = line.split(None, 5)
-            if len(parts) < 2 or "r" not in parts[1]:
-                continue
-            path = parts[5].strip() if len(parts) >= 6 else ""
-            if path in ("[vvar]", "[vvar_vclock]", "[vdso]", "[vsyscall]"):
-                continue
-            lo_s, hi_s = parts[0].split("-", 1)
-            lo, hi = int(lo_s, 16), int(hi_s, 16)
+    try:
+        with open("/proc/self/maps", "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                parts = line.split(None, 5)
+                if len(parts) < 2 or "r" not in parts[1]:
+                    continue
+                path = parts[5].strip() if len(parts) >= 6 else ""
+                if path in ("[vvar]", "[vvar_vclock]", "[vdso]", "[vsyscall]"):
+                    continue
+                lo_s, hi_s = parts[0].split("-", 1)
+                lo, hi = int(lo_s, 16), int(hi_s, 16)
+                if hi > lo:
+                    spans.append((lo, hi))
+        if spans:
+            return spans
+    except OSError:
+        pass
+    lib = _native()
+    if lib is not None:
+        buf = (c_uint64 * 8192)()
+        n = int(lib.vine_regions(buf, 4096))
+        for i in range(n):
+            lo, hi = int(buf[i * 2]), int(buf[i * 2 + 1])
             if hi > lo:
                 spans.append((lo, hi))
+        spans.sort()
+        merged: list[tuple[int, int]] = []
+        for lo, hi in spans:
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        return merged
     return spans
 
 

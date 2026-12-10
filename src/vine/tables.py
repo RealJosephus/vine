@@ -30,18 +30,19 @@ def _offset(value) -> int:
 
 def load_samples(path: str) -> list[dict]:
     out = []
-    for line in open(path, "r", encoding="utf-8"):
-        row = json.loads(line)
-        if row.get("kind") != "change-pair":
-            continue
-        c, f = bytes.fromhex(row["c"]), bytes.fromhex(row["f"])
-        out.append({
-            "c": c, "f": f,
-            "pos": [i for i in range(16) if c[i] != f[i]],
-            "offs": tuple(_offset(v) for v in row["offs"]),
-            "mask": row.get("mask", 0xFF),
-            "iv": row.get("iv"), "inp": row.get("in"),
-        })
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            row = json.loads(line)
+            if row.get("kind") != "change-pair":
+                continue
+            c, f = bytes.fromhex(row["c"]), bytes.fromhex(row["f"])
+            out.append({
+                "c": c, "f": f,
+                "pos": [i for i in range(16) if c[i] != f[i]],
+                "offs": tuple(_offset(v) for v in row["offs"]),
+                "mask": row.get("mask", 0xFF),
+                "iv": row.get("iv"), "inp": row.get("in"),
+            })
     return out
 
 

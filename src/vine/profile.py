@@ -46,7 +46,8 @@ def load(spec: str | None = None) -> dict:
     if not spec:
         return dict(PROFILES[DEFAULT])
     if os.path.isfile(spec):
-        prof = json.load(open(spec, encoding="utf-8"))
+        with open(spec, encoding="utf-8") as fh:
+            prof = json.load(fh)
     elif spec in PROFILES:
         prof = dict(PROFILES[spec])
     else:

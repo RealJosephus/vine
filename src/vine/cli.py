@@ -75,6 +75,8 @@ def cmd_challenge(args) -> int:
     else:
         raise SystemExit("need --vector or --pssh-hex")
 
+    import os
+    os.makedirs(args.out, exist_ok=True)
     cdm = Cdm(args.dll, profile=args.profile, out_dir=args.out, log=_log).load()
     try:
         cdm.create_instance()
@@ -84,7 +86,9 @@ def cmd_challenge(args) -> int:
     finally:
         cdm.destroy()
     path = args.write or "%s/challenge.bin" % args.out
-    open(path, "wb").write(body)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(body)
     _log("challenge   : %d bytes -> %s" % (len(body), path))
     return 0
 

@@ -297,7 +297,8 @@ typedef struct {
     u64 tls_slots[64];
     u8 pad1[0x17c8 - 0x1680];
     u64 tls_expansion;
-    u8 tail[0x2000 - 0x17d0];
+    int hidden_from_debugger;
+    u8 tail[0x2000 - 0x17d4];
 } Teb;
 
 typedef struct {
@@ -368,15 +369,31 @@ static u8 *g_ntdll_base;
 static u8 *g_k32_base;
 static u64 g_sud_allow_off;
 static u64 g_sud_allow_len;
+static volatile unsigned char g_sud_sel = 1; /* SYSCALL_DISPATCH_FILTER_BLOCK */
 static int g_sud_active;
+static int g_patch_active;
+static u64 g_patched_sites[512];
+static int g_npatched;
+static int g_fault_installed;
 static int g_nt_log;
+static int g_verbose = 1;
 
-static __thread Teb *t_teb;
-static __thread int t_hidden_from_debugger;
+#define VLOG(...) do { if (g_verbose) printf(__VA_ARGS__); } while (0)
 
-static Teb *cur_teb(void) { return t_teb ? t_teb : &g_teb; }
-static u32 get_last_error(void) { return cur_teb()->last_error; }
-static void set_last_error(u32 e) { cur_teb()->last_error = e; }
+static pthread_key_t g_teb_key;
+static int g_teb_key_ready;
+
+static __attribute__((noinline)) Teb *cur_teb(void)
+{
+    if (g_teb_key_ready) {
+        Teb *t = (Teb *)pthread_getspecific(g_teb_key);
+        if (t)
+            return t;
+    }
+    return &g_teb;
+}
+static __attribute__((noinline)) u32 get_last_error(void) { return cur_teb()->last_error; }
+static __attribute__((noinline)) void set_last_error(u32 e) { cur_teb()->last_error = e; }
 
 /* ------------------------------------------------------------ posix bits */
 
@@ -529,9 +546,64 @@ static MSA void *s_HeapReAlloc(void *heap, u32 flags, void *p, u64 bytes)
 static MSA int s_HeapDestroy(void *heap) { (void)heap; return 1; }
 
 typedef struct { void *addr; u64 size; } Region;
+typedef struct { u64 lo; u64 hi; } Span;
 static pthread_mutex_t g_vm_lock = PTHREAD_MUTEX_INITIALIZER;
 static Region g_regions[4096];
 static int g_nregions;
+static Span g_comm[8192];
+static int g_ncomm;
+
+static void vm_commit_add_locked(u64 lo, u64 hi)
+{
+    if (hi <= lo)
+        return;
+    for (int i = 0; i < g_ncomm; i++) {
+        if (g_comm[i].hi >= lo && g_comm[i].lo <= hi) {
+            if (lo < g_comm[i].lo)
+                g_comm[i].lo = lo;
+            if (hi > g_comm[i].hi)
+                g_comm[i].hi = hi;
+            return;
+        }
+    }
+    if (g_ncomm < 8192) {
+        g_comm[g_ncomm].lo = lo;
+        g_comm[g_ncomm].hi = hi;
+        g_ncomm++;
+    }
+}
+
+static void vm_commit_del_locked(u64 lo, u64 hi)
+{
+    if (hi <= lo)
+        return;
+    for (int i = 0; i < g_ncomm;) {
+        if (g_comm[i].hi <= lo || g_comm[i].lo >= hi) {
+            i++;
+            continue;
+        }
+        if (lo <= g_comm[i].lo && hi >= g_comm[i].hi) {
+            g_comm[i] = g_comm[--g_ncomm];
+            continue;
+        }
+        if (lo > g_comm[i].lo && hi < g_comm[i].hi) {
+            u64 old_hi = g_comm[i].hi;
+            g_comm[i].hi = lo;
+            if (g_ncomm < 8192) {
+                g_comm[g_ncomm].lo = hi;
+                g_comm[g_ncomm].hi = old_hi;
+                g_ncomm++;
+            }
+            i++;
+            continue;
+        }
+        if (lo <= g_comm[i].lo)
+            g_comm[i].lo = hi;
+        else
+            g_comm[i].hi = lo;
+        i++;
+    }
+}
 
 static int win_prot_to_posix(u32 prot)
 {
@@ -575,20 +647,31 @@ static MSA void *s_VirtualAlloc(void *addr, u64 size, u32 type, u32 prot)
         int inside = vm_contains_locked(a, size);
         pthread_mutex_unlock(&g_vm_lock);
         if (!reserve || inside) {
-            if (mprotect((void *)(uintptr_t)page, (size_t)(end - page), pprot) == 0)
+            if (mprotect((void *)(uintptr_t)page, (size_t)(end - page), pprot) == 0) {
+                pthread_mutex_lock(&g_vm_lock);
+                if (pprot & PROT_READ)
+                    vm_commit_add_locked(page, end);
+                else
+                    vm_commit_del_locked(page, end);
+                pthread_mutex_unlock(&g_vm_lock);
                 return addr;
+            }
         }
     }
 
-    u64 map_len = (size + 0xfffull) & ~0xfffull;
+    u64 a = (u64)(uintptr_t)addr;
+    u64 page = a & ~0xfffull;
+    u64 map_len = addr ? (((a + size + 0xfffull) & ~0xfffull) - page)
+                       : ((size + 0xfffull) & ~0xfffull);
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     if (addr)
         flags |= MAP_FIXED_NOREPLACE;
-    void *p = mmap(addr, (size_t)map_len, pprot, flags, -1, 0);
+    void *p = mmap(addr ? (void *)(uintptr_t)page : NULL, (size_t)map_len, pprot, flags, -1, 0);
     if (p == MAP_FAILED) {
-        if (!addr) {
-            fprintf(stderr, "[vm] alloc %p %llu failed: %s\n", addr,
-                    (unsigned long long)size, strerror(errno));
+        if (!addr || (reserve && !commit)) {
+            if (!addr)
+                fprintf(stderr, "[vm] alloc %p %llu failed: %s\n", addr,
+                        (unsigned long long)size, strerror(errno));
             return NULL;
         }
         p = mmap(NULL, (size_t)map_len, pprot,
@@ -605,6 +688,8 @@ static MSA void *s_VirtualAlloc(void *addr, u64 size, u32 type, u32 prot)
         g_regions[g_nregions].size = map_len;
         g_nregions++;
     }
+    if (commit && (pprot & PROT_READ))
+        vm_commit_add_locked((u64)(uintptr_t)p, (u64)(uintptr_t)p + map_len);
     pthread_mutex_unlock(&g_vm_lock);
     return p;
 }
@@ -617,8 +702,15 @@ static MSA int s_VirtualFree(void *addr, u64 size, u32 type)
         u64 a = (u64)(uintptr_t)addr;
         u64 page = a & ~0xfffull;
         u64 end = (a + (size ? size : 0x1000) + 0xfffull) & ~0xfffull;
-        madvise((void *)(uintptr_t)page, (size_t)(end - page), MADV_DONTNEED);
-        mprotect((void *)(uintptr_t)page, (size_t)(end - page), PROT_NONE);
+        pthread_mutex_lock(&g_vm_lock);
+        int inside = vm_contains_locked(a, size ? size : 0x1000);
+        if (inside)
+            vm_commit_del_locked(page, end);
+        pthread_mutex_unlock(&g_vm_lock);
+        if (inside) {
+            madvise((void *)(uintptr_t)page, (size_t)(end - page), MADV_DONTNEED);
+            mprotect((void *)(uintptr_t)page, (size_t)(end - page), PROT_NONE);
+        }
         return 1;
     }
     pthread_mutex_lock(&g_vm_lock);
@@ -626,6 +718,7 @@ static MSA int s_VirtualFree(void *addr, u64 size, u32 type)
         if (g_regions[i].addr == addr) {
             u64 len = size ? ((size + 0xfffull) & ~0xfffull) : g_regions[i].size;
             g_regions[i] = g_regions[--g_nregions];
+            vm_commit_del_locked((u64)(uintptr_t)addr, (u64)(uintptr_t)addr + len);
             pthread_mutex_unlock(&g_vm_lock);
             munmap(addr, (size_t)len);
             return 1;
@@ -642,9 +735,24 @@ static MSA int s_VirtualProtect(void *addr, u64 size, u32 prot, u32 *old)
     if (!addr || !size)
         return 1;
     u64 a = (u64)(uintptr_t)addr;
+    int in_pe = g_base && a >= (u64)(uintptr_t)g_base &&
+                a + size <= (u64)(uintptr_t)g_base + g_img_size;
+    pthread_mutex_lock(&g_vm_lock);
+    int in_vm = vm_contains_locked(a, size);
+    pthread_mutex_unlock(&g_vm_lock);
+    if (!in_pe && !in_vm)
+        return 1;
     u64 page = a & ~0xfffull;
     u64 end = (a + size + 0xfffull) & ~0xfffull;
-    mprotect((void *)(uintptr_t)page, (size_t)(end - page), win_prot_to_posix(prot));
+    int pprot = win_prot_to_posix(prot);
+    if (mprotect((void *)(uintptr_t)page, (size_t)(end - page), pprot) == 0 && in_vm) {
+        pthread_mutex_lock(&g_vm_lock);
+        if (pprot & PROT_READ)
+            vm_commit_add_locked(page, end);
+        else
+            vm_commit_del_locked(page, end);
+        pthread_mutex_unlock(&g_vm_lock);
+    }
     return 1;
 }
 
@@ -1232,10 +1340,10 @@ static MSA u64 s_GetProcAddress(void *mod, const char *name)
     }
     void *fn = find_import(name);
     if (fn) {
-        printf("[load] GetProcAddress(%s) -> shim\n", name);
+        VLOG("[load] GetProcAddress(%s) -> shim\n", name);
         return (u64)(uintptr_t)fn;
     }
-    printf("[load] GetProcAddress(%s) -> NULL\n", name);
+    VLOG("[load] GetProcAddress(%s) -> NULL\n", name);
     return 0;
 }
 
@@ -1244,7 +1352,7 @@ static MSA u64 s_LoadLibraryW(const u16 *name)
     char buf[160];
     int n = utf16_to_utf8(name, -1, buf, (int)sizeof buf - 1);
     buf[n] = 0;
-    printf("[load] LoadLibraryW %s\n", buf);
+    VLOG("[load] LoadLibraryW %s\n", buf);
     if (getenv("VINE_NO_DXVA2") && !strcasecmp(buf, "dxva2.dll"))
         return 0;
     u64 m = module_for_name(buf);
@@ -1259,7 +1367,7 @@ static MSA u64 s_LoadLibraryExW(const u16 *name, void *f, u32 flags)
     char buf[160];
     int n = utf16_to_utf8(name, -1, buf, (int)sizeof buf - 1);
     buf[n] = 0;
-    printf("[load] LoadLibraryExW %s\n", buf);
+    VLOG("[load] LoadLibraryExW %s\n", buf);
     if (getenv("VINE_NO_DXVA2") && !strcasecmp(buf, "dxva2.dll"))
         return 0;
     u64 m = module_for_name(buf);
@@ -1693,11 +1801,11 @@ static void *thread_tramp(void *p)
     if (ts->widx > 0)
         g_wobj[ts->widx].tid = tid;
     run_tls_callbacks_reason(2);
-    printf("[thread] start tid %d fn %#llx\n", (int)tid,
-           (unsigned long long)(ts->fn - (u64)(uintptr_t)g_base));
+    VLOG("[thread] start tid %d fn %#llx\n", (int)tid,
+         (unsigned long long)(ts->fn - (u64)(uintptr_t)g_base));
     u32 (MSA * fn)(void *) = (void *)(uintptr_t)ts->fn;
     u32 r = fn((void *)(uintptr_t)ts->arg);
-    printf("[thread] end tid %d -> %u\n", (int)tid, r);
+    VLOG("[thread] end tid %d -> %u\n", (int)tid, r);
     run_tls_callbacks_reason(3);
     if (ts->widx > 0) {
         WaitObj *o = &g_wobj[ts->widx];
@@ -2420,9 +2528,9 @@ static int map_image(const char *path)
         }
     }
 
-    printf("[native] image %s base %p size %#llx (preferred %#llx)\n", path,
-           (void *)g_base, (unsigned long long)g_img_size,
-           (unsigned long long)g_pref_base);
+    VLOG("[native] image %s base %p size %#llx (preferred %#llx)\n", path,
+         (void *)g_base, (unsigned long long)g_img_size,
+         (unsigned long long)g_pref_base);
     return 1;
 }
 
@@ -2450,7 +2558,7 @@ static void bind_imports(void)
         d += 20;
     }
     (void)missing;
-    printf("[native] bound %d imports\n", total);
+    VLOG("[native] bound %d imports\n", total);
 }
 
 static void setup_fake_modules(void);
@@ -2469,18 +2577,16 @@ static void init_thread_teb(Teb *t)
     t->pid = (u32)getpid();
     t->tid = (u32)syscall(SYS_gettid);
     t->peb = (u64)(uintptr_t)&g_peb;
-    t_teb = t;
-    t_hidden_from_debugger = 0;
+    t->hidden_from_debugger = 0;
+    if (g_teb_key_ready)
+        pthread_setspecific(g_teb_key, t);
 
-    pthread_attr_t attr;
-    void *stack = NULL;
-    size_t stack_size = 0;
-    if (!pthread_getattr_np(pthread_self(), &attr)) {
-        pthread_attr_getstack(&attr, &stack, &stack_size);
-        pthread_attr_destroy(&attr);
-    }
-    t->stack_base = (u64)(uintptr_t)stack + stack_size;
-    t->stack_limit = (u64)(uintptr_t)stack;
+    volatile u8 stack_anchor = 0;
+    u64 sp = (u64)(uintptr_t)&stack_anchor;
+    t->stack_base = (sp + 0xfffull) & ~0xfffull;
+    /* Keep StackLimit low so __chkstk never probes into unmapped gaps if a
+     * worker thread inherits the main thread's GS base (e.g. under box64). */
+    t->stack_limit = 0x1000ull;
 
     if (g_tls_index_va) {
         u64 size = (g_tls_end > g_tls_start ? g_tls_end - g_tls_start : 0) + g_tls_zero;
@@ -2493,7 +2599,7 @@ static void init_thread_teb(Teb *t)
     }
 
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, t) != 0)
-        fprintf(stderr, "[native] arch_prctl(GS) failed: %s\n", strerror(errno));
+        VLOG("[native] arch_prctl(GS) failed: %s\n", strerror(errno));
     if (g_sud_active)
         enable_sud_thread();
 }
@@ -2676,8 +2782,10 @@ static void setup_fake_modules(void)
         list_push(&g_ldr_data.in_memory_order, &e->in_memory_order);
         list_push(&g_ldr_data.in_init_order, &e->in_init_order);
     }
-    printf("[native] fake ntdll %p kernel32 %p\n", (void *)g_ntdll_base, (void *)g_k32_base);
+    VLOG("[native] fake ntdll %p kernel32 %p\n", (void *)g_ntdll_base, (void *)g_k32_base);
 }
+
+static void fault(int sig, siginfo_t *si, void *uc);
 
 static void nt_log_line(const char *fmt, ...)
 {
@@ -2694,10 +2802,8 @@ static void nt_log_line(const char *fmt, ...)
         return;
 }
 
-static void on_sigsys(int sig, siginfo_t *si, void *uc)
+static void dispatch_nt_syscall(ucontext_t *u, int si_code)
 {
-    (void)sig;
-    ucontext_t *u = uc;
     u32 ssn = (u32)u->uc_mcontext.gregs[REG_RAX];
     u64 a1 = (u64)u->uc_mcontext.gregs[REG_R10];
     u64 a2 = (u64)u->uc_mcontext.gregs[REG_RDX];
@@ -2834,7 +2940,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *uc)
             if (len < 1 || !info) {
                 status = 0xc0000004u;
             } else {
-                *info = (u8)(t_hidden_from_debugger ? 1 : 0);
+                *info = (u8)(cur_teb()->hidden_from_debugger ? 1 : 0);
                 if (ret_len)
                     *ret_len = 1;
                 status = 0;
@@ -2929,7 +3035,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *uc)
             if (a3 != 0 || a4 != 0)
                 status = 0xc0000004u;
             else {
-                t_hidden_from_debugger = 1;
+                cur_teb()->hidden_from_debugger = 1;
                 status = 0;
             }
         } else {
@@ -2956,12 +3062,83 @@ static void on_sigsys(int sig, siginfo_t *si, void *uc)
     }
     default:
         nt_log_line("[nt] UNHANDLED ssn=%u (si_code=%d) at rip=%#llx (+%#llx)\n",
-                    ssn, si ? si->si_code : -1, (unsigned long long)rip,
+                    ssn, si_code, (unsigned long long)rip,
                     (unsigned long long)(rip - (u64)(uintptr_t)g_base));
         status = 0xc0000002u; /* STATUS_NOT_IMPLEMENTED */
         break;
     }
     u->uc_mcontext.gregs[REG_RAX] = (greg_t)status;
+}
+
+static void on_sigsys(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig;
+    dispatch_nt_syscall((ucontext_t *)uc, si ? si->si_code : -1);
+}
+
+static void on_sigill(int sig, siginfo_t *si, void *uc)
+{
+    ucontext_t *u = uc;
+    u64 rip = (u64)u->uc_mcontext.gregs[REG_RIP];
+    for (int i = 0; i < g_npatched; i++) {
+        if (g_patched_sites[i] == rip) {
+            u->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip + 2);
+            dispatch_nt_syscall(u, 0);
+            return;
+        }
+    }
+    if (g_fault_installed) {
+        fault(sig, si, uc);
+        return;
+    }
+    signal(SIGILL, SIG_DFL);
+}
+
+static void patch_direct_syscalls(void)
+{
+    u32 nsec = rd16(g_file + g_pe + 6);
+    u32 optsz = rd16(g_file + g_pe + 20);
+    const u8 *sec = g_file + g_pe + 24 + optsz;
+    g_npatched = 0;
+    for (u32 s = 0; s < nsec; s++) {
+        u32 chars = rd32(sec + s * 40 + 36);
+        if (!(chars & 0x20000000u)) /* IMAGE_SCN_MEM_EXECUTE */
+            continue;
+        u32 va = rd32(sec + s * 40 + 12);
+        u32 vsz = rd32(sec + s * 40 + 8);
+        if (vsz < 10)
+            continue;
+        u8 *p = g_base + va;
+        for (u32 i = 0; i + 10 <= vsz; i++) {
+            if (p[i] == 0x48 && p[i + 1] == 0x83 && p[i + 2] == 0xec &&
+                (p[i + 3] == 0x28 || p[i + 3] == 0x30) &&
+                p[i + 4] == 0x0f && p[i + 5] == 0x05 &&
+                p[i + 6] == 0x48 && p[i + 7] == 0x83 && p[i + 8] == 0xc4 &&
+                p[i + 9] == p[i + 3]) {
+                p[i + 5] = 0x0b; /* syscall -> ud2 */
+                if (g_npatched < 512)
+                    g_patched_sites[g_npatched++] = (u64)(uintptr_t)(p + i + 4);
+            }
+        }
+    }
+    if (g_ntdll_base) {
+        for (u32 off = 0x2000; off + 11 <= 0x2400; off += 0x20) {
+            u8 *st = g_ntdll_base + off;
+            if (st[0] == 0x4c && st[1] == 0x8b && st[2] == 0xd1 &&
+                st[3] == 0xb8 && st[8] == 0x0f && st[9] == 0x05 && st[10] == 0xc3) {
+                st[9] = 0x0b; /* syscall -> ud2 */
+                if (g_npatched < 512)
+                    g_patched_sites[g_npatched++] = (u64)(uintptr_t)(st + 8);
+            }
+        }
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sigill;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGILL, &sa, NULL);
+    g_patch_active = 1;
+    VLOG("[native] patched %d direct syscalls (ud2 fallback)\n", g_npatched);
 }
 
 static void enable_sud_thread(void)
@@ -2970,22 +3147,44 @@ static void enable_sud_thread(void)
         return;
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
               (unsigned long)g_sud_allow_off,
-              (unsigned long)g_sud_allow_len, NULL) != 0)
+              (unsigned long)g_sud_allow_len, (unsigned long)&g_sud_sel) != 0)
         fprintf(stderr, "[native] prctl(SUD) failed: %s\n", strerror(errno));
 }
 
 static void setup_sud(void)
 {
-    u64 img_end = (u64)(uintptr_t)g_base + g_img_size;
+    if (getenv("VINE_PATCH_SYSCALL")) {
+        patch_direct_syscalls();
+        return;
+    }
+    u64 img_lo = (u64)(uintptr_t)g_base;
+    u64 img_end = img_lo + g_img_size;
+    if (g_ntdll_base) {
+        u64 ne = (u64)(uintptr_t)g_ntdll_base + 0x4000ull;
+        if ((u64)(uintptr_t)g_ntdll_base < img_lo)
+            img_lo = (u64)(uintptr_t)g_ntdll_base;
+        if (ne > img_end)
+            img_end = ne;
+    }
     u64 boundary = 0x200000000ull;
     if (img_end >= boundary)
         boundary = (img_end + 0x10000000ull) & ~0xfffffffull;
     u64 exe_addr = (u64)(uintptr_t)&setup_sud;
-    u64 libc_addr = (u64)(uintptr_t)&syscall;
-    if (exe_addr < boundary || libc_addr < boundary) {
-        fprintf(stderr, "[native] host code (%#llx / %#llx) below SUD boundary %#llx; SUD disabled\n",
-                (unsigned long long)exe_addr, (unsigned long long)libc_addr,
-                (unsigned long long)boundary);
+    void *libc_sym = dlsym(RTLD_NEXT, "syscall");
+    u64 libc_addr = (u64)(uintptr_t)(libc_sym ? libc_sym : (void *)&syscall);
+    VLOG("[native] sud layout img=[%#llx..%#llx) exe=%#llx libc=%#llx\n",
+         (unsigned long long)img_lo, (unsigned long long)img_end,
+         (unsigned long long)exe_addr, (unsigned long long)libc_addr);
+    if (libc_addr >= boundary) {
+        g_sud_allow_off = boundary;
+        g_sud_allow_len = 0x7fffffffffffffffULL - boundary;
+    } else if (libc_addr < img_lo) {
+        g_sud_allow_off = 0x1000ull;
+        g_sud_allow_len = img_lo - 0x1000ull;
+    } else {
+        VLOG("[native] host code (%#llx / %#llx) overlaps PE range; using ud2 fallback\n",
+             (unsigned long long)exe_addr, (unsigned long long)libc_addr);
+        patch_direct_syscalls();
         return;
     }
     struct sigaction sa;
@@ -2993,11 +3192,17 @@ static void setup_sud(void)
     sa.sa_sigaction = on_sigsys;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sa, NULL);
-    g_sud_allow_off = boundary;
-    g_sud_allow_len = 0x7fffffffffffffffULL - boundary;
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
+              (unsigned long)g_sud_allow_off,
+              (unsigned long)g_sud_allow_len, (unsigned long)&g_sud_sel) != 0) {
+        VLOG("[native] prctl(SUD) unavailable (%s); using ud2 fallback\n", strerror(errno));
+        patch_direct_syscalls();
+        return;
+    }
     g_sud_active = 1;
-    enable_sud_thread();
-    printf("[native] sud enabled (allow >= %#llx)\n", (unsigned long long)boundary);
+    VLOG("[native] sud enabled (allow [%#llx..%#llx))\n",
+         (unsigned long long)g_sud_allow_off,
+         (unsigned long long)(g_sud_allow_off + g_sud_allow_len));
 }
 
 static void setup_teb(void)
@@ -3025,14 +3230,14 @@ static void setup_teb(void)
         if (g_tls_index_va)
             *(u32 *)(uintptr_t)g_tls_index_va = 0;
         g_tls_used |= 1ull;
-        printf("[native] tls block %llu bytes\n",
-               (unsigned long long)(g_tls_end - g_tls_start + g_tls_zero));
+        VLOG("[native] tls block %llu bytes\n",
+             (unsigned long long)(g_tls_end - g_tls_start + g_tls_zero));
     }
 
     setup_sud();
     init_thread_teb(&g_teb);
-    printf("[native] teb %p peb %p tls %p\n", (void *)&g_teb, (void *)&g_peb,
-           (void *)(uintptr_t)g_teb.tls_ptr);
+    VLOG("[native] teb %p peb %p tls %p\n", (void *)&g_teb, (void *)&g_peb,
+         (void *)(uintptr_t)g_teb.tls_ptr);
 }
 
 static u32 g_main_tid;
@@ -3138,12 +3343,14 @@ static void install_fault_handler(void)
 {
     if (getenv("VINE_NO_HANDLER"))
         return;
+    g_fault_installed = 1;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGILL, &sa, NULL);
+    if (!g_patch_active)
+        sigaction(SIGILL, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
     sigaction(SIGTRAP, &sa, NULL);
@@ -3163,12 +3370,12 @@ static void run_tls_callbacks_reason(u32 reason)
         typedef void (MSA * cb_t)(void *, u32, void *);
         ((cb_t)(uintptr_t)*list)(g_base, reason, NULL);
         if (reason == 1)
-            printf("[native] tls[%d] +%#llx\n", n,
-                   (unsigned long long)(*list - (u64)(uintptr_t)g_base));
+            VLOG("[native] tls[%d] +%#llx\n", n,
+                 (unsigned long long)(*list - (u64)(uintptr_t)g_base));
         n++;
     }
     if (reason == 1)
-        printf("[native] tls callbacks %d\n", n);
+        VLOG("[native] tls callbacks %d\n", n);
 }
 
 static void run_tls_callbacks(void)
@@ -3181,9 +3388,9 @@ static void run_dllmain(void)
     if (!g_entry)
         return;
     typedef int (MSA * entry_t)(void *, u32, void *);
-    printf("[native] dllmain at +%#x\n", g_entry);
+    VLOG("[native] dllmain at +%#x\n", g_entry);
     int r = ((entry_t)(g_base + g_entry))(g_base, 1, NULL);
-    printf("[native] dllmain %d\n", r);
+    VLOG("[native] dllmain %d\n", r);
 }
 
 /* ---------------------------------------------------------------- host */
@@ -3287,13 +3494,14 @@ static MSA double h_wall_time(Host *h)
 
 static MSA void h_initialized(Host *h, int ok)
 {
-    h->initialized = ok ? 1 : -1;
+    int flag = (ok & 0xff) ? 1 : 0;
+    h->initialized = flag ? 1 : -1;
     if (g_has_py_cbs) {
         if (g_py_cbs.on_initialized)
-            g_py_cbs.on_initialized(ok);
+            g_py_cbs.on_initialized(flag);
         return;
     }
-    printf("[cdm] OnInitialized(%d)\n", ok);
+    printf("[cdm] OnInitialized(%d)\n", flag);
 }
 
 static MSA void h_resolve(Host *h, u32 id)
@@ -3462,6 +3670,22 @@ static MSA void *get_host(int version, void *user)
 
 /* ----------------------------------------------------------- shared api */
 
+static u64 g_core_tbl;
+static u64 g_core_entry;
+
+static void init_core_tramp(void)
+{
+    u8 *p = g_core_tramp;
+    u64 tbl_addr = (u64)(uintptr_t)&g_core_tbl;
+    u64 ent_addr = (u64)(uintptr_t)&g_core_entry;
+    /* mov rax, &g_core_tbl; mov rax, [rax]; mov r11, &g_core_entry; mov r11, [r11]; jmp r11 */
+    p[0] = 0x48; p[1] = 0xB8; memcpy(p + 2, &tbl_addr, 8);
+    p[10] = 0x48; p[11] = 0x8B; p[12] = 0x00;
+    p[13] = 0x49; p[14] = 0xBB; memcpy(p + 15, &ent_addr, 8);
+    p[23] = 0x4D; p[24] = 0x8B; p[25] = 0x1B;
+    p[26] = 0x41; p[27] = 0xFF; p[28] = 0xE3;
+}
+
 static int vine_init_runtime(const char *dll, int install_faults)
 {
     if (g_base)
@@ -3484,11 +3708,14 @@ static int vine_init_runtime(const char *dll, int install_faults)
         fprintf(stderr, "[native] core trampoline page failed\n");
         return 0;
     }
+    init_core_tramp();
     g_main_tid = (u32)syscall(SYS_gettid);
     g_trace = getenv("VINE_TRACE") != NULL;
     g_cs_log = getenv("VINE_CS") != NULL;
     g_nt_log = getenv("VINE_NT") != NULL;
     load_syms();
+    if (!g_teb_key_ready && pthread_key_create(&g_teb_key, NULL) == 0)
+        g_teb_key_ready = 1;
     pthread_mutex_init(&g_once.lock, NULL);
     g_host.vtbl = g_host_vtbl;
 
@@ -3505,6 +3732,7 @@ static int vine_init_runtime(const char *dll, int install_faults)
 
 EXPORT(u64) vine_load(const char *dll_path)
 {
+    g_verbose = getenv("VINE_DEBUG") != NULL;
     if (!vine_init_runtime(dll_path, getenv("VINE_NATIVE_FAULT") != NULL))
         return 0;
     return (u64)(uintptr_t)g_base;
@@ -3541,12 +3769,32 @@ EXPORT(u64) vine_call_ms(u64 fn, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6,
 
 EXPORT(void) vine_call_core(u64 entry, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 tbl)
 {
-    u8 *p = g_core_tramp;
-    p[0] = 0x48; p[1] = 0xB8; memcpy(p + 2, &tbl, 8);
-    p[10] = 0x49; p[11] = 0xBB; memcpy(p + 12, &entry, 8);
-    p[20] = 0x41; p[21] = 0xFF; p[22] = 0xE3;
+    g_core_tbl = tbl;
+    g_core_entry = entry;
     typedef void (MSA * core_fn)(u64, u64, u64, u64, u64);
-    ((core_fn)(uintptr_t)p)(a1, a2, a3, a4, a5);
+    ((core_fn)(uintptr_t)g_core_tramp)(a1, a2, a3, a4, a5);
+}
+
+EXPORT(int) vine_regions(u64 *out_pairs, int max_pairs)
+{
+    if (!out_pairs || max_pairs <= 0)
+        return 0;
+    int n = 0;
+    if (g_base && g_img_size && n < max_pairs) {
+        out_pairs[n * 2] = (u64)(uintptr_t)g_base;
+        out_pairs[n * 2 + 1] = (u64)(uintptr_t)g_base + g_img_size;
+        n++;
+    }
+    pthread_mutex_lock(&g_vm_lock);
+    for (int i = 0; i < g_ncomm && n < max_pairs; i++) {
+        if (g_comm[i].hi > g_comm[i].lo) {
+            out_pairs[n * 2] = g_comm[i].lo;
+            out_pairs[n * 2 + 1] = g_comm[i].hi;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_vm_lock);
+    return n;
 }
 
 EXPORT(int) vine_protect_rw(u64 addr, u64 size)
