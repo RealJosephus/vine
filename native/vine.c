@@ -86,7 +86,7 @@ static void load_syms(void)
     if (fd < 0)
         return;
     struct stat st;
-    if (fstat(fd, &st) || st.st_size <= 0) {
+    if (fstat(fd, &st) || st.st_size <= 0 || st.st_size > (off_t)64 << 20) {
         close(fd);
         return;
     }
@@ -128,6 +128,11 @@ static void load_syms(void)
 
 static const char *sym_name(u64 addr, u64 *off)
 {
+    static int syms_loaded;
+    if (!syms_loaded) {
+        syms_loaded = 1;
+        load_syms();
+    }
     u64 rva = addr - g_exe_base;
     const char *best = NULL;
     u64 best_addr = 0;
@@ -3762,7 +3767,6 @@ static int vine_init_runtime(const char *dll, int install_faults)
     g_trace = getenv("VINE_TRACE") != NULL;
     g_cs_log = getenv("VINE_CS") != NULL;
     g_nt_log = getenv("VINE_NT") != NULL;
-    load_syms();
     if (!g_teb_key_ready && pthread_key_create(&g_teb_key, NULL) == 0)
         g_teb_key_ready = 1;
     pthread_mutex_init(&g_once.lock, NULL);

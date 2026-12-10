@@ -105,35 +105,30 @@ def find_pair(cdm: Cdm, tables: list[dict], log=print) -> dict:
 
     for ci, name_a in enumerate(cores):
         for ta in tables:
-            for shape_a in (0, 1):
-                step = _stream(0x243F6A8885A308D3 ^ (ci << 40)
-                               ^ (ta["slot"] << 16) ^ (shape_a * 0x9E3779B9))
-                xs, ys = [], []
-                for _ in range(8):
-                    x = step()
-                    xs.append(x)
-                    cdm.core(name_a, ta["addr"],
-                             x if shape_a == 0 else zero,
-                             zero if shape_a == 0 else x, out_addr)
-                    calls += 1
-                    ys.append(plat.read(out_addr, 16))
-                for name_b in cores:
-                    for tb in tables:
-                        for shape_b in (0, 1):
-                            ok = 0
-                            for i in range(8):
-                                cdm.core(name_b, tb["addr"],
-                                         ys[i] if shape_b == 0 else zero,
-                                         zero if shape_b == 0 else ys[i], out_addr)
-                                calls += 1
-                                if plat.read(out_addr, 16) == xs[i]:
-                                    ok += 1
-                            if shape_a == 1 and shape_b == 0 and ok == 8:
-                                ctr = name_a.startswith("ctr")
-                                if best is None or (ctr and not best["ctr"]):
-                                    best = {"e": name_a, "e_slot": ta["slot"],
-                                            "d": name_b, "d_slot": tb["slot"],
-                                            "ctr": ctr, "ok": ok}
+            step = _stream(0x243F6A8885A308D3 ^ (ci << 40)
+                           ^ (ta["slot"] << 16) ^ 0x9E3779B9)
+            xs, ys = [], []
+            for _ in range(8):
+                x = step()
+                xs.append(x)
+                cdm.core(name_a, ta["addr"], zero, x, out_addr)
+                calls += 1
+                ys.append(plat.read(out_addr, 16))
+            for name_b in cores:
+                for tb in tables:
+                    ok = 0
+                    for i in range(8):
+                        cdm.core(name_b, tb["addr"], ys[i], zero, out_addr)
+                        calls += 1
+                        if plat.read(out_addr, 16) != xs[i]:
+                            break
+                        ok += 1
+                    if ok == 8:
+                        ctr = name_a.startswith("ctr")
+                        if best is None or (ctr and not best["ctr"]):
+                            best = {"e": name_a, "e_slot": ta["slot"],
+                                    "d": name_b, "d_slot": tb["slot"],
+                                    "ctr": ctr, "ok": ok}
     if best is None:
         raise RuntimeError("no core/table pair round-trips")
     best["calls"] = calls
