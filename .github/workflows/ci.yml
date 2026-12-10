@@ -1,0 +1,153 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: windows (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: "3.13"
+          - os: windows-11-arm
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: x64
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Session against the CDM
+        run: python -m pytest -m cdm -v --junitxml=junit.xml
+      - name: Session from the command line
+        run: python -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+      - name: Show the key
+        run: Get-Content out/ci/keys.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.os }}
+          path: out/ci
+
+  wine:
+    name: wine (devel, amd64)
+    runs-on: ubuntu-latest
+    env:
+      WINEARCH: win64
+      WINEDEBUG: "-all"
+      WINEDLLOVERRIDES: "mscoree,mshtml="
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wine
+        run: |
+          sudo mkdir -pm755 /etc/apt/keyrings
+          curl -sSL -o /tmp/winehq.key https://dl.winehq.org/wine-builds/winehq.key
+          sudo gpg -o /etc/apt/keyrings/winehq-archive.key --dearmor /tmp/winehq.key
+          . /etc/os-release
+          sudo curl -sSL -o /etc/apt/sources.list.d/winehq.sources \
+            "https://dl.winehq.org/wine-builds/ubuntu/dists/${UBUNTU_CODENAME}/winehq-${UBUNTU_CODENAME}.sources"
+          sudo apt-get update
+          sudo apt-get install -y wine-devel-amd64
+          ls /opt/wine-devel/bin
+          echo /opt/wine-devel/bin >> "$GITHUB_PATH"
+      - name: Windows Python
+        run: |
+          wine --version
+          curl -sSL -o python.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
+          mkdir -p py
+          unzip -q python.zip -d py
+          printf 'python311.zip\n.\nLib\\site-packages\nimport site\n' > py/python311._pth
+          curl -sSL -o get-pip.py https://bootstrap.pypa.io/get-pip.py
+          wine py/python.exe get-pip.py
+          wine py/python.exe -m pip install --quiet pytest
+          cp -r src/vine py/
+      - name: Session against the CDM
+        run: |
+          setarch $(uname -m) -R wine py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line
+        run: |
+          setarch $(uname -m) -R wine py/python.exe -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          test -s out/ci/keys.txt
+      - name: Show the key
+        run: cat out/ci/keys.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-wine
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-wine
+          path: out/ci
+
+  macos:
+    name: macos (wine devel)
+    runs-on: macos-latest
+    continue-on-error: true
+    env:
+      WINEDEBUG: "-all"
+      WINEDLLOVERRIDES: "mscoree,mshtml="
+      WINEPREFIX: ${{ github.workspace }}/.wine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wine
+        run: |
+          arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
+          curl -sSL -o /tmp/wine.tar.xz \
+            "https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.23/wine-devel-11.23-macos-x64.tar.xz"
+          mkdir -p wine
+          tar -xf /tmp/wine.tar.xz -C wine
+          WINE=$(find "$PWD/wine" -type f -name wine -perm -111 | head -1)
+          echo "WINE=$WINE" >> "$GITHUB_ENV"
+          "$WINE" --version
+      - name: Windows Python
+        run: |
+          curl -sSL -o python.zip https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip
+          mkdir -p py
+          unzip -q python.zip -d py
+          printf 'python311.zip\n.\nLib\\site-packages\nimport site\n' > py/python311._pth
+          curl -sSL -o get-pip.py https://bootstrap.pypa.io/get-pip.py
+          "$WINE" py/python.exe get-pip.py
+          "$WINE" py/python.exe -m pip install --quiet pytest
+          cp -r src/vine py/
+      - name: Session against the CDM
+        run: |
+          "$WINE" py/python.exe -m pytest -m cdm -v -s -p no:faulthandler --junitxml=junit.xml
+          test -s junit.xml
+      - name: Session from the command line
+        run: |
+          "$WINE" py/python.exe -m vine --dll vendor/widevinecdm.dll --vector tests/vectors/axinom-cmaf-h264-singlekey --out out/ci
+          test -s out/ci/keys.txt
+      - name: Show the key
+        run: cat out/ci/keys.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-macos
+          path: junit.xml
+      - name: Upload run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-macos
+          path: out/ci
