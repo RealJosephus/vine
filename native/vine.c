@@ -503,44 +503,96 @@ static void *find_import(const char *name);
 
 static MSA void *s_GetProcessHeap(void) { return (void *)0x1000; }
 
+typedef struct HeapHdr {
+    u64 size;
+    struct HeapHdr *prev;
+    struct HeapHdr *next;
+    u64 _pad;
+} HeapHdr;
+
+static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
+static HeapHdr *g_heap_head;
+
+static void heap_link_locked(HeapHdr *h)
+{
+    h->prev = NULL;
+    h->next = g_heap_head;
+    if (g_heap_head)
+        g_heap_head->prev = h;
+    g_heap_head = h;
+}
+
+static void heap_unlink_locked(HeapHdr *h)
+{
+    if (h->prev)
+        h->prev->next = h->next;
+    else if (g_heap_head == h)
+        g_heap_head = h->next;
+    if (h->next)
+        h->next->prev = h->prev;
+    h->prev = h->next = NULL;
+}
+
 static MSA void *s_HeapAlloc(void *heap, u32 flags, u64 bytes)
 {
     (void)heap;
-    u8 *p = malloc((size_t)bytes + 16);
-    if (!p)
+    HeapHdr *h = malloc((size_t)bytes + sizeof(HeapHdr));
+    if (!h)
         return NULL;
-    *(u64 *)p = bytes;
+    h->size = bytes;
+    h->_pad = 0;
+    pthread_mutex_lock(&g_heap_lock);
+    heap_link_locked(h);
+    pthread_mutex_unlock(&g_heap_lock);
+    u8 *out = (u8 *)(h + 1);
     if (flags & 8)
-        memset(p + 16, 0, (size_t)bytes);
-    return p + 16;
+        memset(out, 0, (size_t)bytes);
+    return out;
 }
 
 static MSA int s_HeapFree(void *heap, u32 flags, void *p)
 {
     (void)heap; (void)flags;
-    if (p)
-        free((u8 *)p - 16);
+    if (p) {
+        HeapHdr *h = (HeapHdr *)p - 1;
+        pthread_mutex_lock(&g_heap_lock);
+        heap_unlink_locked(h);
+        free(h);
+        pthread_mutex_unlock(&g_heap_lock);
+    }
     return 1;
 }
 
 static MSA u64 s_HeapSize(void *heap, u32 flags, const void *p)
 {
     (void)heap; (void)flags;
-    return p ? *(const u64 *)((const u8 *)p - 16) : (u64)-1;
+    return p ? ((const HeapHdr *)p - 1)->size : (u64)-1;
 }
 
 static MSA void *s_HeapReAlloc(void *heap, u32 flags, void *p, u64 bytes)
 {
     if (!p)
         return s_HeapAlloc(heap, flags, bytes);
-    u64 old = *(u64 *)((u8 *)p - 16);
-    u8 *q = realloc((u8 *)p - 16, (size_t)bytes + 16);
-    if (!q)
+    HeapHdr *h = (HeapHdr *)p - 1;
+    u64 old = h->size;
+    pthread_mutex_lock(&g_heap_lock);
+    heap_unlink_locked(h);
+    pthread_mutex_unlock(&g_heap_lock);
+    HeapHdr *q = realloc(h, (size_t)bytes + sizeof(HeapHdr));
+    if (!q) {
+        pthread_mutex_lock(&g_heap_lock);
+        heap_link_locked(h);
+        pthread_mutex_unlock(&g_heap_lock);
         return NULL;
-    *(u64 *)q = bytes;
+    }
+    q->size = bytes;
+    pthread_mutex_lock(&g_heap_lock);
+    heap_link_locked(q);
+    pthread_mutex_unlock(&g_heap_lock);
+    u8 *out = (u8 *)(q + 1);
     if ((flags & 8) && bytes > old)
-        memset(q + 16 + old, 0, (size_t)(bytes - old));
-    return q + 16;
+        memset(out + old, 0, (size_t)(bytes - old));
+    return out;
 }
 
 static MSA int s_HeapDestroy(void *heap) { (void)heap; return 1; }
@@ -704,13 +756,12 @@ static MSA int s_VirtualFree(void *addr, u64 size, u32 type)
         u64 end = (a + (size ? size : 0x1000) + 0xfffull) & ~0xfffull;
         pthread_mutex_lock(&g_vm_lock);
         int inside = vm_contains_locked(a, size ? size : 0x1000);
-        if (inside)
-            vm_commit_del_locked(page, end);
-        pthread_mutex_unlock(&g_vm_lock);
         if (inside) {
+            vm_commit_del_locked(page, end);
             madvise((void *)(uintptr_t)page, (size_t)(end - page), MADV_DONTNEED);
             mprotect((void *)(uintptr_t)page, (size_t)(end - page), PROT_NONE);
         }
+        pthread_mutex_unlock(&g_vm_lock);
         return 1;
     }
     pthread_mutex_lock(&g_vm_lock);
@@ -719,8 +770,8 @@ static MSA int s_VirtualFree(void *addr, u64 size, u32 type)
             u64 len = size ? ((size + 0xfffull) & ~0xfffull) : g_regions[i].size;
             g_regions[i] = g_regions[--g_nregions];
             vm_commit_del_locked((u64)(uintptr_t)addr, (u64)(uintptr_t)addr + len);
-            pthread_mutex_unlock(&g_vm_lock);
             munmap(addr, (size_t)len);
+            pthread_mutex_unlock(&g_vm_lock);
             return 1;
         }
     }
@@ -737,22 +788,20 @@ static MSA int s_VirtualProtect(void *addr, u64 size, u32 prot, u32 *old)
     u64 a = (u64)(uintptr_t)addr;
     int in_pe = g_base && a >= (u64)(uintptr_t)g_base &&
                 a + size <= (u64)(uintptr_t)g_base + g_img_size;
-    pthread_mutex_lock(&g_vm_lock);
-    int in_vm = vm_contains_locked(a, size);
-    pthread_mutex_unlock(&g_vm_lock);
-    if (!in_pe && !in_vm)
-        return 1;
     u64 page = a & ~0xfffull;
     u64 end = (a + size + 0xfffull) & ~0xfffull;
     int pprot = win_prot_to_posix(prot);
-    if (mprotect((void *)(uintptr_t)page, (size_t)(end - page), pprot) == 0 && in_vm) {
-        pthread_mutex_lock(&g_vm_lock);
-        if (pprot & PROT_READ)
-            vm_commit_add_locked(page, end);
-        else
-            vm_commit_del_locked(page, end);
-        pthread_mutex_unlock(&g_vm_lock);
+    pthread_mutex_lock(&g_vm_lock);
+    int in_vm = vm_contains_locked(a, size);
+    if (in_pe || in_vm) {
+        if (mprotect((void *)(uintptr_t)page, (size_t)(end - page), pprot) == 0 && in_vm) {
+            if (pprot & PROT_READ)
+                vm_commit_add_locked(page, end);
+            else
+                vm_commit_del_locked(page, end);
+        }
     }
+    pthread_mutex_unlock(&g_vm_lock);
     return 1;
 }
 
@@ -3794,7 +3843,107 @@ EXPORT(int) vine_regions(u64 *out_pairs, int max_pairs)
         }
     }
     pthread_mutex_unlock(&g_vm_lock);
+    pthread_mutex_lock(&g_heap_lock);
+    for (HeapHdr *h = g_heap_head; h && n < max_pairs; h = h->next) {
+        if (h->size >= 64) {
+            u64 lo = (u64)(uintptr_t)(h + 1);
+            out_pairs[n * 2] = lo;
+            out_pairs[n * 2 + 1] = lo + h->size;
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&g_heap_lock);
     return n;
+}
+
+static int vm_comm_covers_locked(u64 lo, u64 hi)
+{
+    u64 cur = lo;
+    while (cur < hi) {
+        u64 best = cur;
+        for (int i = 0; i < g_ncomm; i++) {
+            if (g_comm[i].lo <= cur && g_comm[i].hi > best)
+                best = g_comm[i].hi;
+        }
+        if (best <= cur)
+            return 0;
+        cur = best;
+    }
+    return 1;
+}
+
+static pthread_mutex_t g_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_probe_pipe[2] = {-1, -1};
+
+EXPORT(int) vine_read_safe(u64 addr, void *dst, u64 size)
+{
+    if (!addr || !dst || !size || addr + size < addr)
+        return 0;
+    if (g_base && g_img_size &&
+        addr >= (u64)(uintptr_t)g_base &&
+        addr + size <= (u64)(uintptr_t)g_base + g_img_size) {
+        memcpy(dst, (const void *)(uintptr_t)addr, (size_t)size);
+        return 1;
+    }
+    pthread_mutex_lock(&g_vm_lock);
+    if (vm_comm_covers_locked(addr, addr + size)) {
+        memcpy(dst, (const void *)(uintptr_t)addr, (size_t)size);
+        pthread_mutex_unlock(&g_vm_lock);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_vm_lock);
+    pthread_mutex_lock(&g_heap_lock);
+    for (HeapHdr *h = g_heap_head; h; h = h->next) {
+        u64 lo = (u64)(uintptr_t)(h + 1);
+        if (addr >= lo && addr + size <= lo + h->size) {
+            memcpy(dst, (const void *)(uintptr_t)addr, (size_t)size);
+            pthread_mutex_unlock(&g_heap_lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_heap_lock);
+
+    pthread_mutex_lock(&g_pipe_lock);
+    if (g_probe_pipe[0] < 0) {
+        if (pipe(g_probe_pipe) != 0) {
+            pthread_mutex_unlock(&g_pipe_lock);
+            return 0;
+        }
+        fcntl(g_probe_pipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(g_probe_pipe[1], F_SETFD, FD_CLOEXEC);
+        fcntl(g_probe_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(g_probe_pipe[1], F_SETFL, O_NONBLOCK);
+    }
+    u64 off = 0;
+    int ok = 1;
+    while (off < size) {
+        size_t chunk = (size - off) > 4096 ? 4096 : (size_t)(size - off);
+        ssize_t w;
+        do {
+            w = write(g_probe_pipe[1], (const u8 *)(uintptr_t)(addr + off), chunk);
+        } while (w < 0 && errno == EINTR);
+        if (w <= 0) {
+            ok = 0;
+            break;
+        }
+        size_t got = 0;
+        while (got < (size_t)w) {
+            ssize_t r;
+            do {
+                r = read(g_probe_pipe[0], (u8 *)dst + off + got, (size_t)w - got);
+            } while (r < 0 && errno == EINTR);
+            if (r <= 0) {
+                ok = 0;
+                break;
+            }
+            got += (size_t)r;
+        }
+        if (!ok)
+            break;
+        off += (u64)w;
+    }
+    pthread_mutex_unlock(&g_pipe_lock);
+    return ok;
 }
 
 EXPORT(int) vine_protect_rw(u64 addr, u64 size)

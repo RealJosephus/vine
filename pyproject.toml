@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "vine"
 version = "1.0.0"
-description = "Host for widevinecdm.dll: licence to content key, on Windows or under Wine"
+description = "Host for widevinecdm.dll: licence to content key across Windows, Linux, Wine, and macOS"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = []
 
 [project.optional-dependencies]

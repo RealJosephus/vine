@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 
-from .aes import INV_SBOX, encrypt_block, invert_schedule
+from .aes import INV_SBOX, encrypt_block_expanded, expand, invert_schedule
+
+_INV_XOR = tuple(bytes(INV_SBOX[b ^ k] for b in range(256)) for k in range(256))
 
 
 def _offset(value) -> int:
@@ -48,22 +50,24 @@ def load_samples(path: str) -> list[dict]:
 
 # --------------------------------------------------------------- fingerprints
 
-def _fingerprints(rows: list[dict], pos: int) -> dict[int, bytes]:
+def _fingerprints(rows: list[dict], pos: int) -> dict[int, int]:
     """For every candidate key byte, the change vector it would produce."""
-    return {k: bytes(INV_SBOX[r["c"][pos] ^ k] ^ INV_SBOX[r["f"][pos] ^ k]
-                     for r in rows)
-            for k in range(256)}
+    cs = bytes(r["c"][pos] for r in rows)
+    fs = bytes(r["f"][pos] for r in rows)
+    return {k: int.from_bytes(cs.translate(tbl), "little")
+            ^ int.from_bytes(fs.translate(tbl), "little")
+            for k, tbl in enumerate(_INV_XOR)}
 
 
-def _equal_columns(a: dict[int, bytes], b: dict[int, bytes]) -> list[tuple[int, int]]:
+def _equal_columns(a: dict[int, int], b: dict[int, int]) -> list[tuple[int, int]]:
     """Candidate pairs (k_a, k_b) whose change vectors are identical."""
-    index: dict[bytes, list[int]] = defaultdict(list)
+    index: dict[int, list[int]] = defaultdict(list)
     for k, vec in a.items():
-        if any(vec):
+        if vec:
             index[vec].append(k)
     out = []
     for k, vec in b.items():
-        if any(vec) and vec in index:
+        if vec and vec in index:
             out.extend((ki, k) for ki in index[vec])
     return out
 
@@ -108,14 +112,20 @@ def pairwise_votes(rows: list[dict], min_votes: int = 2):
 def verify_key(rows: list[dict], key: bytes) -> tuple[int, int]:
     """Every row carries `(iv, E_K(iv))` because `c = in ^ E_K(iv)`."""
     ok = bad = 0
+    schedule = expand(key)
+    cache: dict[bytes, bytes] = {}
     for r in rows:
         if not r.get("iv") or not r.get("inp"):
             continue
         iv, inp = bytes.fromhex(r["iv"]), bytes.fromhex(r["inp"])
         if len(iv) != 16 or len(inp) != 16:
             continue
+        ct = cache.get(iv)
+        if ct is None:
+            ct = encrypt_block_expanded(schedule, iv)
+            cache[iv] = ct
         want = bytes(a ^ b for a, b in zip(r["c"], inp))
-        if encrypt_block(key, iv) == want:
+        if ct == want:
             ok += 1
         else:
             bad += 1

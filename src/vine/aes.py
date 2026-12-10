@@ -66,8 +66,7 @@ def invert_schedule(k10: bytes) -> bytes:
     return bytes(b for word in w[0:4] for b in word)          # type: ignore[misc]
 
 
-def encrypt_block(key: bytes, block: bytes) -> bytes:
-    w = expand(key)
+def encrypt_block_expanded(w: list[list[int]], block: bytes) -> bytes:
     s = [block[i] ^ w[i // 4][i % 4] for i in range(16)]
     for rnd in range(1, 11):
         s = [SBOX[b] for b in s]
@@ -81,6 +80,10 @@ def encrypt_block(key: bytes, block: bytes) -> bytes:
             s = out
         s = [s[i] ^ w[rnd * 4 + i // 4][i % 4] for i in range(16)]
     return bytes(s)
+
+
+def encrypt_block(key: bytes, block: bytes) -> bytes:
+    return encrypt_block_expanded(expand(key), block)
 
 
 def self_test(key: bytes = bytes.fromhex("15b2aaf906ebec6309d40f91289127b8")) -> bool:

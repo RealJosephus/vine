@@ -131,6 +131,8 @@ def _native():
     lib.vine_alloc_exec.restype = c_uint64
     lib.vine_regions.argtypes = [POINTER(c_uint64), c_int]
     lib.vine_regions.restype = c_int
+    lib.vine_read_safe.argtypes = [c_uint64, c_void_p, c_uint64]
+    lib.vine_read_safe.restype = c_int
     _nat = lib
     return _nat
 
@@ -213,7 +215,27 @@ def call_core(entry: int, a1: int, a2: int, a3: int, a4: int, a5: int, tbl: int)
     _native().vine_call_core(int(entry), int(a1), int(a2), int(a3), int(a4), int(a5), int(tbl))
 
 
-def _parse_proc_maps() -> list[tuple[int, int]]:
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    spans = sorted((lo, hi) for lo, hi in spans if hi > lo)
+    merged: list[tuple[int, int]] = []
+    for lo, hi in spans:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _native_tracked_spans() -> list[tuple[int, int]]:
+    lib = _native()
+    if lib is None:
+        return []
+    buf = (c_uint64 * 65536)()
+    n = int(lib.vine_regions(buf, 32768))
+    return _merge_spans([(int(buf[i * 2]), int(buf[i * 2 + 1])) for i in range(n)])
+
+
+def _proc_maps_spans() -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     try:
         with open("/proc/self/maps", "r", encoding="ascii", errors="replace") as fh:
@@ -228,27 +250,15 @@ def _parse_proc_maps() -> list[tuple[int, int]]:
                 lo, hi = int(lo_s, 16), int(hi_s, 16)
                 if hi > lo:
                     spans.append((lo, hi))
-        if spans:
-            return spans
     except OSError:
-        pass
-    lib = _native()
-    if lib is not None:
-        buf = (c_uint64 * 8192)()
-        n = int(lib.vine_regions(buf, 4096))
-        for i in range(n):
-            lo, hi = int(buf[i * 2]), int(buf[i * 2 + 1])
-            if hi > lo:
-                spans.append((lo, hi))
-        spans.sort()
-        merged: list[tuple[int, int]] = []
-        for lo, hi in spans:
-            if merged and lo <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
-            else:
-                merged.append((lo, hi))
-        return merged
-    return spans
+        return []
+    return _merge_spans(spans)
+
+
+def _parse_proc_maps() -> list[tuple[int, int]]:
+    tracked = _native_tracked_spans()
+    proc = _proc_maps_spans()
+    return _merge_spans(tracked + proc) if proc else tracked
 
 
 def _spans_cover(spans: list[tuple[int, int]], addr: int, size: int) -> bool:
@@ -266,19 +276,28 @@ def _spans_cover(spans: list[tuple[int, int]], addr: int, size: int) -> bool:
     return True
 
 
+def _yield_chunks(spans: list[tuple[int, int]], chunk: int = 16 * 1024 * 1024):
+    for lo, hi in spans:
+        cur = lo
+        while cur < hi:
+            nxt = min(cur + chunk, hi)
+            yield cur, nxt - cur, True
+            if nxt >= hi:
+                break
+            cur = nxt - 32
+
+
 def regions():
     global _MBI, _maps_cache
     if is_native_linux():
-        _maps_cache = _parse_proc_maps()
-        chunk = 16 * 1024 * 1024
-        for lo, hi in _maps_cache:
-            cur = lo
-            while cur < hi:
-                nxt = min(cur + chunk, hi)
-                yield cur, nxt - cur, True
-                if nxt >= hi:
-                    break
-                cur = nxt - 32
+        tracked = _native_tracked_spans()
+        proc = _proc_maps_spans()
+        _maps_cache = _merge_spans(tracked + proc) if proc else tracked
+        yield from _yield_chunks(tracked)
+        if proc:
+            extra = [(lo, hi) for lo, hi in proc
+                     if not _spans_cover(tracked, lo, hi - lo)]
+            yield from _yield_chunks(extra)
         return
     if _MBI is None:
         _MBI = _MemoryInfo()
@@ -327,6 +346,19 @@ def readable(addr: int, size: int) -> bool:
 
 def read(addr: int, size: int) -> bytes:
     return ctypes.string_at(addr, size)
+
+
+def read_safe(addr: int, size: int) -> bytes:
+    if not addr or addr < 0x10000 or size <= 0:
+        return b""
+    if is_native_linux():
+        buf = ctypes.create_string_buffer(size)
+        if _native().vine_read_safe(addr, buf, size):
+            return buf.raw
+        return b""
+    if not readable(addr, size):
+        return b""
+    return read(addr, size)
 
 
 def qword(addr: int) -> int:

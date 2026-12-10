@@ -1,7 +1,7 @@
 """vine: a small, portable Widevine runtime.
 
-The runtime has two halves.  `platform` is the only OS-dependent code (it needs a
-Windows x64 process, which Wine provides on Linux and macOS); everything else --
+The runtime has two halves.  `platform` is the only OS-dependent code (Windows
+x64, Wine, or Linux x64 native via `libvine_native.so`); everything else --
 the host callback object, the AES cores inside the CDM and the table reading --
 is plain Python and identical on every platform.
 

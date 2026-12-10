@@ -11,6 +11,7 @@ hold a valid address, because the CDM calls it whether or not anyone listens.
 """
 from __future__ import annotations
 
+import os
 import struct
 import time
 from ctypes import (CFUNCTYPE, POINTER, Structure, addressof, c_double, c_int, c_int64,
@@ -151,7 +152,7 @@ class Host:
         body = plat.read(msg, msg_n) if msg and msg_n else b""
         self._seq += 1
         name = "msg-%d-type%d.bin" % (self._seq, int(mtype))
-        with open("%s/%s" % (self.out_dir, name), "wb") as fh:
+        with open(os.path.join(self.out_dir, name), "wb") as fh:
             fh.write(body)
         self.challenge = body
         self.log("[cdm] OnSessionMessage(type=%d, size=%d)" % (int(mtype), len(body)))

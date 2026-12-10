@@ -85,7 +85,7 @@ def cmd_challenge(args) -> int:
         body = cdm.generate_request(init_data)
     finally:
         cdm.destroy()
-    path = args.write or "%s/challenge.bin" % args.out
+    path = args.write or os.path.join(args.out, "challenge.bin")
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "wb") as fh:
         fh.write(body)

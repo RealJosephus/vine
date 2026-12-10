@@ -72,7 +72,9 @@ def locate_kid(kid: bytes, profile: dict, log=print) -> tuple[int, list[dict]]:
     for base, size, usable in plat.regions():
         if not usable:
             continue
-        block = plat.read(base, size)
+        block = plat.read_safe(base, size)
+        if not block:
+            continue
         at = block.find(kid)
         while at >= 0:
             here = base + at
@@ -162,6 +164,8 @@ def sample(cdm: Cdm, kid: bytes, out_dir: str, data: bytes, *, blocks: int = 256
     _, _, out_addr = cdm.scratch()
     zero = b"\0" * 16
 
+    if len(data) < 16:
+        data = data.ljust(16, b"\0")
     span = max(16, (len(data) // 16) * 16)
     filled = data * (blocks * 16 // span + 1)
     inputs = [filled[i * 16:(i + 1) * 16] for i in range(blocks)]
@@ -200,23 +204,25 @@ def sample(cdm: Cdm, kid: bytes, out_dir: str, data: bytes, *, blocks: int = 256
             for off, width in words:
                 original = plat.read(table + off, width)
                 plat.memmove(table + off, bytes(b ^ step_mask for b in original))
-            for idx, b in enumerate(inputs):
-                out = run(b)
-                calls += 1
-                moved = sum(1 for i in range(16) if out[i] != reference[idx][i])
-                if moved and produced < pairs_cap:
-                    inp, iv = (zero, b) if is_ctr else (b, zero)
-                    offs = ["0x%x" % o if w == 1 else "0x%x*%x" % (o, w) for o, w in words]
-                    fh.write(json.dumps({
-                        "kind": "change-pair", "pid": os.getpid(), "core": e_name,
-                        "slot": e_slot, "off": words[0][0], "offs": offs,
-                        "mask": step_mask, "span": words[0][1], "idx": idx, "diffs": moved,
-                        "in": inp.hex(), "iv": iv.hex(),
-                        "c": reference[idx].hex(), "f": out.hex()}) + "\n")
-                    produced += 1
-            for off, width in words:
-                original = plat.read(table + off, width)
-                plat.memmove(table + off, bytes(b ^ step_mask for b in original))
+            try:
+                for idx, b in enumerate(inputs):
+                    out = run(b)
+                    calls += 1
+                    moved = sum(1 for i in range(16) if out[i] != reference[idx][i])
+                    if moved and produced < pairs_cap:
+                        inp, iv = (zero, b) if is_ctr else (b, zero)
+                        offs = ["0x%x" % o if w == 1 else "0x%x*%x" % (o, w) for o, w in words]
+                        fh.write(json.dumps({
+                            "kind": "change-pair", "pid": os.getpid(), "core": e_name,
+                            "slot": e_slot, "off": words[0][0], "offs": offs,
+                            "mask": step_mask, "span": words[0][1], "idx": idx, "diffs": moved,
+                            "in": inp.hex(), "iv": iv.hex(),
+                            "c": reference[idx].hex(), "f": out.hex()}) + "\n")
+                        produced += 1
+            finally:
+                for off, width in words:
+                    original = plat.read(table + off, width)
+                    plat.memmove(table + off, bytes(b ^ step_mask for b in original))
             fh.flush()
 
     summary = {"kid": kid.hex(), "node": "0x%x" % node, "tables": len(tables),
