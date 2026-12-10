@@ -1,6 +1,8 @@
 """Patch upstream jart/blink source for PR_SET_SYSCALL_USER_DISPATCH (+ Emscripten/macOS fixes)."""
 from __future__ import annotations
 
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -75,6 +77,16 @@ def patch_native(root: Path) -> None:
 
 
 def patch_wasm(root: Path) -> None:
+    # Without a JIT, Blink decodes through a tiny 512-entry direct-mapped decode cache; large guest
+    # loops (the CDM) thrash it and re-decode constantly. Grow it (power of two) to keep hot code decoded.
+    entries = int(os.environ.get("VINE_BLINK_ICACHE", "16384"))
+    assert entries > 0 and entries & (entries - 1) == 0
+    mh = root / "blink" / "machine.h"
+    t = mh.read_text(encoding="utf-8")
+    t, n = re.subn(r"u64 icache\[\d+\]\[kInstructionBytes / 8\];", f"u64 icache[{entries}][kInstructionBytes / 8];", t)
+    assert n == 1
+    mh.write_text(t, encoding="utf-8")
+
     sc = root / "blink" / "syscall.c"
     t = sc.read_text(encoding="utf-8")
     t = t.replace("emscripten_sleep(50);", "usleep(50000);")

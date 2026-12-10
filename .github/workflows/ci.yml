@@ -10,7 +10,7 @@ on:
         description: which platform to run
         type: choice
         default: all
-        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64]
+        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64, wasm-bench]
 
 jobs:
   wasm-build:
@@ -48,6 +48,8 @@ jobs:
         include:
           - os: ubuntu-latest
             node: "22"
+          - os: ubuntu-latest
+            node: "24"
           - os: ubuntu-24.04-arm
             node: "22"
           - os: macos-15
@@ -56,6 +58,8 @@ jobs:
             node: "22"
           - os: windows-latest
             node: "22"
+          - os: windows-latest
+            node: "24"
           - os: windows-11-arm
             node: "22"
     steps:
@@ -78,6 +82,43 @@ jobs:
           node bindings/node/src/cli.mjs aes
           node --test tests/node/binding.test.mjs
 
+  wasm-bench:
+    name: wasm-bench (${{ matrix.name }})
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'wasm-bench'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: icache-vs-original
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build baseline (A) and candidate (B) wasm runtimes
+        run: |
+          VINE_BLINK_ICACHE=512 BLINK_DIR=/tmp/blinkA sh scripts/build-wasm-runtime.sh build/a
+          WASM_CFLAGS='${{ matrix.cflags }}' WASM_LDFLAGS='${{ matrix.ldflags }}' BLINK_DIR=/tmp/blinkB sh scripts/build-wasm-runtime.sh build/b
+      - name: Paired A/B timing of live CDM key extraction (A B A B)
+        timeout-minutes: 25
+        run: |
+          rm -f vendor/widevinecdm.dll
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          for round in 1 2; do
+            for v in a b; do
+              mkdir -p out/$v
+              start=$(date +%s)
+              python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$v -- \
+                env VINE_NATIVE_FAULT=1 node build/$v/blink.js -m build/$v/vine-x86_64-musl extract \
+                --pssh-file out/$v/pssh.bin --request-file out/$v/license-request.bin \
+                --license-file out/$v/license-response.bin \
+                --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$v > out/$v/log.txt 2>&1
+              end=$(date +%s)
+              echo "BENCH ${{ matrix.name }} round=$round variant=$v wall=$((end-start))s" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          done
   windows:
     name: windows (${{ matrix.os }}, py${{ matrix.python }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
@@ -170,8 +211,8 @@ jobs:
           . /etc/os-release
           sudo curl -sSL --connect-timeout 20 --max-time 180 --retry 3 -o /etc/apt/sources.list.d/winehq.sources \
             "https://dl.winehq.org/wine-builds/ubuntu/dists/${UBUNTU_CODENAME}/winehq-${UBUNTU_CODENAME}.sources"
-          sudo apt-get update -qq
-          sudo apt-get install -y --install-recommends winehq-${{ matrix.flavour }} gcc-mingw-w64-x86-64
+          for i in 1 2 3; do sudo apt-get update -qq && break || sleep 5; done
+          sudo apt-get install -y -o Acquire::Retries=3 --install-recommends winehq-${{ matrix.flavour }} gcc-mingw-w64-x86-64
           wine --version
       - name: Cross-build Windows x64 runtime with embedded CDM (MinGW)
         run: |
