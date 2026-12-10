@@ -85,42 +85,41 @@ jobs:
           node --test tests/node/binding.test.mjs
 
   wasm-bench:
-    name: wasm-bench (${{ matrix.name }})
+    name: wasm-bench (paired A/B/C on same runner)
     if: github.event_name == 'workflow_dispatch' && inputs.target == 'wasm-bench'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: icache-vs-original
     steps:
       - uses: actions/checkout@v4
       - uses: mymindstorm/setup-emsdk@v14
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build baseline (A) and candidate (B) wasm runtimes
+      - name: Build baseline (a), fast-strict (b), and fast-bus (c) wasm runtimes
         run: |
-          VINE_BLINK_ICACHE=512 BLINK_DIR=/tmp/blinkA sh scripts/build-wasm-runtime.sh build/a
-          WASM_CFLAGS='${{ matrix.cflags }}' WASM_LDFLAGS='${{ matrix.ldflags }}' BLINK_DIR=/tmp/blinkB sh scripts/build-wasm-runtime.sh build/b
-      - name: Paired A/B timing of live CDM key extraction (A B A B)
-        timeout-minutes: 25
+          VINE_BLINK_FAST=0 BLINK_DIR=/tmp/blinkA sh scripts/build-wasm-runtime.sh build/a
+          VINE_BLINK_FAST=1 WASM_CFLAGS='-DVINE_STRICT_BUS' BLINK_DIR=/tmp/blinkB sh scripts/build-wasm-runtime.sh build/b
+          VINE_BLINK_FAST=1 BLINK_DIR=/tmp/blinkC sh scripts/build-wasm-runtime.sh build/c
+      - name: Paired timing of live CDM key extraction (a b c a b c)
+        timeout-minutes: 30
         run: |
           rm -f vendor/widevinecdm.dll
-          lscpu | grep -E 'Model name|^CPU\(s\)'
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
           for round in 1 2; do
-            for v in a b; do
+            for v in a b c; do
               mkdir -p out/$v
-              start=$(date +%s)
+              start=$(date +%s%3N)
               python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$v -- \
                 env VINE_NATIVE_FAULT=1 node build/$v/blink.js -m build/$v/vine-x86_64-musl extract \
                 --pssh-file out/$v/pssh.bin --request-file out/$v/license-request.bin \
                 --license-file out/$v/license-response.bin \
                 --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$v > out/$v/log.txt 2>&1
-              end=$(date +%s)
-              echo "BENCH ${{ matrix.name }} round=$round variant=$v wall=$((end-start))s" | tee -a "$GITHUB_STEP_SUMMARY"
+              end=$(date +%s%3N)
+              ms=$((end-start))
+              stats=$(grep '^stats' out/$v/log.txt || true)
+              echo "BENCH round=$round variant=$v wall_ms=$ms $stats" | tee -a "$GITHUB_STEP_SUMMARY"
             done
           done
+          echo "::notice title=wasm-bench::$(tr '\n' '; ' < "$GITHUB_STEP_SUMMARY")"
   browser:
     name: browser (${{ matrix.os }}, ${{ matrix.browser }}${{ matrix.channel && format(' / {0}', matrix.channel) || '' }})
     needs: wasm-build
