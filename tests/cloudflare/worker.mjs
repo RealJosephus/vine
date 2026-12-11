@@ -24,7 +24,7 @@ export default {
     if (!guestRes.ok) {
       return Response.json({ ok: false, error: `guest fetch HTTP ${guestRes.status}` }, { status: 502 });
     }
-    const guestBytes = new Uint8Array(await guestRes.arrayBuffer());
+    let guestBytes = new Uint8Array(await guestRes.arrayBuffer());
     mark("fetchGuest");
 
     const cdm = await Cdm.open({
@@ -35,6 +35,7 @@ export default {
       stepQuanta: 250_000,
       onLog: (l) => logs.push(l),
     });
+    guestBytes = null;
     mark("open");
 
     try {

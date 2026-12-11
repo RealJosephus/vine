@@ -419,6 +419,10 @@ static int CoopRun(int max_quanta, int wake_sleep) {
 #endif
       int code = s->exitcode;
       FreeMachine(m);
+#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)
+      WasmJitDumpStats();
+      WasmJitShutdown();
+#endif
       g_coop_cur = 0;
       g_coop_done = true;
       g_coop_exitcode = code;
@@ -436,6 +440,10 @@ static int CoopRun(int max_quanta, int wake_sleep) {
                          : 0;
         FreeMachine(ex);
         if (!g_coop_cur) {
+#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)
+          WasmJitDumpStats();
+          WasmJitShutdown();
+#endif
           g_coop_done = true;
           g_coop_exitcode = 0;
           return 2;

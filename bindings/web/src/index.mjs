@@ -500,6 +500,9 @@ export class Cdm {
     try {
       await this._rpc.call("close", {}, 5_000);
     } catch {}
+    if (this._rpc) {
+      this._rpc.mod = null;
+    }
   }
 
   async [Symbol.asyncDispose]() {

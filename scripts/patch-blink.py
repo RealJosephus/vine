@@ -206,7 +206,11 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
     if "WasmJitTryRun(" not in t:
         old_rst = "void ResetTlb(struct Machine *);"
         assert old_rst in t
-        t = t.replace(old_rst, old_rst + "\nint WasmJitTryRun(struct Machine *);\nvoid WasmJitDumpStats(void);", 1)
+        t = t.replace(
+            old_rst,
+            old_rst + "\nint WasmJitTryRun(struct Machine *);\nvoid WasmJitDumpStats(void);\nvoid WasmJitShutdown(void);",
+            1,
+        )
     if "icache_pc[" not in t:
         old_ic = f"u64 icache[{entries}][kInstructionBytes / 8];"
         assert old_ic in t
@@ -896,7 +900,10 @@ def patch_wasm_memory(root: Path) -> None:
     mm = root / "blink" / "memorymalloc.c"
     t = mm.read_text(encoding="utf-8")
     if "SplitHugeReservedPte(" not in t:
-        # 2a. Wrap NewHostPage / FreeHostPage to avoid unused-function warnings on Emscripten
+        # 2a. Wrap unused g_bssmachine and NewHostPage / FreeHostPage on Emscripten
+        old_bss = "struct Machine g_bssmachine;"
+        if old_bss in t:
+            t = t.replace(old_bss, "#ifndef __EMSCRIPTEN__\n" + old_bss + "\n#endif", 1)
         old_nhp = (
             "static struct HostPage *NewHostPage(void) {\n"
             "  return (struct HostPage *)malloc(sizeof(struct HostPage));\n"
@@ -1541,6 +1548,22 @@ DoneMadvise:
             + "  return 0;\n"
             + "}"
             + t[m_ma.end() :]
+        )
+        sc.write_text(t, encoding="utf-8")
+
+    # 5b. syscall.c: release JIT wasmTable slots on SysExitGroup
+    t = sc.read_text(encoding="utf-8")
+    if "WasmJitShutdown(" not in t:
+        old_eg = "    FreeMachine(m);\n#ifdef HAVE_JIT"
+        assert old_eg in t
+        t = t.replace(
+            old_eg,
+            "    FreeMachine(m);\n"
+            "#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)\n"
+            "    WasmJitShutdown();\n"
+            "#endif\n"
+            "#ifdef HAVE_JIT",
+            1,
         )
         sc.write_text(t, encoding="utf-8")
 

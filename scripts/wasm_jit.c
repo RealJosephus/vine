@@ -48,8 +48,8 @@ _Static_assert(ARRAYLEN(((struct Machine *)0)->tlb) == 8192, "MachineTlb array m
 #define WJIT_WINDOW_BACK      8192ULL
 #define WJIT_WINDOW_FWD       24576ULL
 #define WJIT_HOT_BUCKETS      16384
-#define WJIT_HOT_THRESHOLD    64
-#define WJIT_CACHE_SLOTS      131072
+#define WJIT_HOT_THRESHOLD    128
+#define WJIT_CACHE_SLOTS      65536
 #define WJIT_MAX_MODULES      8192
 #define WJIT_BUDGET           32768
 #define WJIT_MAX_RET_BLKS     24
@@ -109,8 +109,9 @@ u32 WasmJitTlbFill(struct Machine *m, u32 va_lo, u32 va_hi, u32 size, u32 writab
  *   bit 0 (1): wasmMemory is shared (SharedArrayBuffer)
  *   bit 1 (2): return_call_indirect + importing wasmTable supported for cross-module tail chaining */
 EM_JS(int, wjit_probe_js, (void), {
+  var root = (typeof Module !== 'undefined' && Module) ? Module : globalThis;
   try {
-    if (globalThis.__wjitDisabled) return -1;
+    if (root.__wjitDisabled) return -1;
     new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
     var buf = wasmMemory.buffer;
     var flags = (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) ? 1 : 0;
@@ -129,7 +130,7 @@ EM_JS(int, wjit_probe_js, (void), {
     }
     return flags;
   } catch (e) {
-    globalThis.__wjitDisabled = true;
+    root.__wjitDisabled = true;
     return -1;
   }
 });
@@ -139,8 +140,9 @@ EM_JS(int, wjit_probe_js, (void), {
  *  <= -2 : JS table handle (call via wjit_call_js(-(handle + 2), m, blk, budget))
  *   -1   : compilation failed / disallowed by embedder */
 EM_JS(int, wjit_compile_js, (const u8 *bytes, int len), {
+  var root = (typeof Module !== 'undefined' && Module) ? Module : globalThis;
   try {
-    if (globalThis.__wjitDisabled) return -1;
+    if (root.__wjitDisabled) return -1;
     var copy = new Uint8Array(len);
     copy.set(HEAPU8.subarray(bytes, bytes + len));
     var mod = new WebAssembly.Module(copy);
@@ -153,21 +155,28 @@ EM_JS(int, wjit_compile_js, (const u8 *bytes, int len), {
     var fn = inst.exports.r;
     if (typeof wasmTable !== 'undefined' && wasmTable.grow) {
       try {
-        var slot = wasmTable.length;
-        wasmTable.grow(1);
+        if (root.__wjitBase === undefined) {
+          root.__wjitBase = wasmTable.length;
+          root.__wjitNext = wasmTable.length;
+        }
+        var slot = root.__wjitNext;
+        if (slot >= wasmTable.length) {
+          wasmTable.grow(slot - wasmTable.length + 1);
+        }
         wasmTable.set(slot, fn);
+        root.__wjitNext = slot + 1;
         return slot;
       } catch (e) {}
     }
-    var fns = globalThis.__wjitFns || (globalThis.__wjitFns = []);
+    var fns = root.__wjitFns || (root.__wjitFns = []);
     var id = fns.length;
     fns.push(fn);
     return -(id + 2);
   } catch (e) {
     if (e && e.name === 'CompileError' && /disallowed|CSP|eval/i.test(String(e))) {
-      globalThis.__wjitDisabled = true;
-    } else if (!globalThis.__wjitLoggedErr) {
-      globalThis.__wjitLoggedErr = true;
+      root.__wjitDisabled = true;
+    } else if (!root.__wjitLoggedErr) {
+      root.__wjitLoggedErr = true;
       console.error('[wjit] compile/link failed:', e);
     }
     return -1;
@@ -175,7 +184,21 @@ EM_JS(int, wjit_compile_js, (const u8 *bytes, int len), {
 });
 
 EM_JS(int, wjit_call_js, (int id, struct Machine *m, u32 blk, u32 budget), {
-  return globalThis.__wjitFns[id](m, blk, budget) | 0;
+  var root = (typeof Module !== 'undefined' && Module) ? Module : globalThis;
+  return root.__wjitFns[id](m, blk, budget) | 0;
+});
+
+EM_JS(void, wjit_release_js, (int reset_cursor), {
+  var root = (typeof Module !== 'undefined' && Module) ? Module : globalThis;
+  if (typeof wasmTable !== 'undefined' && root.__wjitBase !== undefined) {
+    var end = root.__wjitNext !== undefined ? root.__wjitNext : wasmTable.length;
+    if (end > wasmTable.length) end = wasmTable.length;
+    for (var i = root.__wjitBase; i < end; i++) {
+      try { wasmTable.set(i, null); } catch (e) {}
+    }
+    if (reset_cursor) root.__wjitNext = root.__wjitBase;
+  }
+  if (root.__wjitFns) root.__wjitFns = null;
 });
 
 /* -------------------------------------------------------------------------- */
@@ -201,6 +224,7 @@ struct WjitState {
   u64 hits;
   u32 mem_shared;
   u32 mem_max_pages;
+  u16 hot_threshold;
   bool can_chain;
   bool disabled;
   bool stats;
@@ -322,6 +346,14 @@ static struct WjitState *wjit_get_state(struct Machine *m) {
     st->can_chain = ((caps & 2) != 0) && !(nc && nc[0] && nc[0] != '0');
     if (st->can_chain) atomic_store_explicit(&g_wjit_stats.chain_enabled, 1, memory_order_relaxed);
     st->mem_max_pages = 65536u; /* matches any wasm32 memory (actual.max <= 65536) */
+    st->hot_threshold = WJIT_HOT_THRESHOLD;
+    {
+      const char *ht = getenv("BLINK_WASM_JIT_HOT");
+      if (ht && ht[0]) {
+        int v = atoi(ht);
+        if (v >= 1 && v <= 65535) st->hot_threshold = (u16)v;
+      }
+    }
     st->epoch = atomic_load_explicit(&m->system->wjit_epoch, memory_order_acquire);
     st->inited = true;
     g_wjit = st;
@@ -330,9 +362,21 @@ static struct WjitState *wjit_get_state(struct Machine *m) {
   if (UNLIKELY(st->epoch != cur_epoch)) {
     memset(st->cache, 0, sizeof(st->cache));
     memset(st->hot, 0, sizeof(st->hot));
+    st->modules = 0;
+    st->table_modules = 0;
+    st->js_modules = 0;
+    wjit_release_js(1);
     st->epoch = cur_epoch;
   }
   return st;
+}
+
+void WasmJitShutdown(void) {
+  if (g_wjit) {
+    wjit_release_js(1);
+    free(g_wjit);
+    g_wjit = 0;
+  }
 }
 
 static inline u32 wjit_hash(u64 pc) {
@@ -1228,6 +1272,10 @@ static bool build_region(struct WjitState *st, struct Machine *m, u64 entry_pc, 
     u64 pc = queue[qh++];
     if (!in_window(entry_pc, pc)) continue;
     if (find_block_by_pc(rg, pc) >= 0) continue;
+    if (rg->nblocks > 0 && st->can_chain) {
+      struct WjitSlot *ex = wjit_find(st, pc);
+      if (ex->pc == pc && ex->handle > 0) continue;
+    }
 
     /* Check if pc lands inside an existing block -> split that block */
     bool split_done = false;
@@ -1268,9 +1316,18 @@ static bool build_region(struct WjitState *st, struct Machine *m, u64 entry_pc, 
 
     u64 cur = pc;
     for (u32 step = 0; step < WJIT_MAX_BLK_INSNS && rg->ninsns < WJIT_MAX_INSNS; step++) {
-      if (step > 0 && find_block_by_pc(rg, cur) >= 0) {
-        b->exit_pc[0] = cur;
-        break;
+      if (step > 0) {
+        if (find_block_by_pc(rg, cur) >= 0) {
+          b->exit_pc[0] = cur;
+          break;
+        }
+        if (st->can_chain) {
+          struct WjitSlot *ex = wjit_find(st, cur);
+          if (ex->pc == cur && ex->handle > 0) {
+            b->exit_pc[0] = cur;
+            break;
+          }
+        }
       }
       struct XedDecodedInst x;
       struct WInsn insn;
@@ -3697,7 +3754,7 @@ int WasmJitTryRun(struct Machine *m) {
     if (st->modules >= WJIT_MAX_MODULES) break;
 
     u32 hk = wjit_hash(pc) & (WJIT_HOT_BUCKETS - 1);
-    if (++st->hot[hk] < WJIT_HOT_THRESHOLD) break;
+    if (++st->hot[hk] < st->hot_threshold) break;
     st->hot[hk] = 0;
 
     /* Compile hot CFG region */
