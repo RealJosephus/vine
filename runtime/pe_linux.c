@@ -2540,7 +2540,7 @@ static void *resolve(const char *dll, const char *name)
 
 /* --------------------------------------------------------------- loader */
 
-static int map_image_mem(const u8 *buf, size_t len, const char *label)
+static int map_image_mem(const u8 *buf, size_t len, const char *label, int reclaim_src)
 {
     if (!buf || len < 0x100) {
         fprintf(stderr, "[native] empty PE buffer\n");
@@ -2582,18 +2582,65 @@ static int map_image_mem(const u8 *buf, size_t len, const char *label)
     g_base = p;
     memcpy(g_base, buf, hdrs);
 
-    u32 nsec = rd16(buf + g_pe + 6);
-    const u8 *sec = buf + g_pe + 24 + optsz;
+    u32 nsec = rd16(g_base + g_pe + 6);
+    const u8 *sec = g_base + g_pe + 24 + optsz;
+    uintptr_t pmask = 4095u, emb_lo = 0, emb_hi = 0, unmapped_to = 0;
+    int monotonic = 0;
+    if (reclaim_src && len >= 8192 &&
+        (u64)g_pe + 24u + optsz + (u64)nsec * 40u <= hdrs) {
+        long psz = sysconf(_SC_PAGESIZE);
+        if (psz < 4096)
+            psz = 4096;
+        pmask = (uintptr_t)psz - 1u;
+        emb_lo = ((uintptr_t)buf + pmask) & ~pmask;
+        emb_hi = ((uintptr_t)buf + len) & ~pmask;
+        unmapped_to = emb_lo;
+        if (emb_hi > emb_lo) {
+            monotonic = 1;
+            u64 prev_end = 0;
+            for (u32 i = 0; i < nsec; i++) {
+                u32 rsz = rd32(sec + i * 40 + 16);
+                u32 raw = rd32(sec + i * 40 + 20);
+                if (rsz && raw) {
+                    if ((u64)raw < prev_end || (u64)raw + rsz > len) {
+                        monotonic = 0;
+                        break;
+                    }
+                    prev_end = (u64)raw + rsz;
+                }
+            }
+        }
+    }
     for (u32 i = 0; i < nsec; i++) {
-        u32 vsz = rd32(sec + i * 40 + 8);
         u32 va = rd32(sec + i * 40 + 12);
         u32 rsz = rd32(sec + i * 40 + 16);
         u32 raw = rd32(sec + i * 40 + 20);
-        if (rsz && raw)
-            memcpy(g_base + va, buf + raw, rsz);
+        if (rsz && raw) {
+            if (monotonic) {
+                size_t off = 0;
+                while (off < rsz) {
+                    size_t chunk = rsz - off;
+                    if (chunk > (1u << 20))
+                        chunk = (1u << 20);
+                    memcpy(g_base + va + off, buf + raw + off, chunk);
+                    off += chunk;
+                    uintptr_t done = ((uintptr_t)(buf + raw + off)) & ~pmask;
+                    if (done > emb_hi)
+                        done = emb_hi;
+                    if (done > unmapped_to) {
+                        (void)munmap((void *)unmapped_to, (size_t)(done - unmapped_to));
+                        unmapped_to = done;
+                    }
+                }
+            } else {
+                memcpy(g_base + va, buf + raw, rsz);
+            }
+        }
         /* g_base comes from fresh MAP_ANONYMOUS mmap, so vsz > rsz tail is already zero-filled;
            skipping memset preserves lazy demand-zeroing and avoids faulting untouched .bss pages. */
     }
+    if (reclaim_src && emb_hi > unmapped_to)
+        (void)munmap((void *)unmapped_to, (size_t)(emb_hi - unmapped_to));
 
     u64 delta = (u64)(uintptr_t)g_base - g_pref_base;
     if (delta && g_dir[5][0]) {
@@ -2659,7 +2706,7 @@ static int map_image_file(const char *path)
         fprintf(stderr, "[native] short read\n");
         return 0;
     }
-    int r = map_image_mem(buf, len, path);
+    int r = map_image_mem(buf, len, path, 0);
     free(buf);
     return r;
 }
@@ -3771,23 +3818,12 @@ int vine_plat_load_dll(const char *path, uint64_t *out_base)
         g_teb_key_ready = 1;
     pthread_mutex_init(&g_once.lock, NULL);
 
-    int mapped = use_embedded ? map_image_mem(emb_data, emb_size, "<embedded>")
+    int mapped = use_embedded ? map_image_mem(emb_data, emb_size, "<embedded>", 1)
                               : map_image_file(path);
     if (!mapped) {
         pthread_mutex_unlock(&g_init_lock);
         vine_set_error("failed to map PE image: %s", use_embedded ? "<embedded>" : path);
         return VINE_ERR_LOAD;
-    }
-    if (use_embedded && emb_data && emb_size >= 8192) {
-        /* Reclaim the page-aligned interior of the embedded PE blob once copied into g_base. */
-        long psz = sysconf(_SC_PAGESIZE);
-        if (psz < 4096)
-            psz = 4096;
-        uintptr_t mask = (uintptr_t)psz - 1u;
-        uintptr_t lo = ((uintptr_t)emb_data + mask) & ~mask;
-        uintptr_t hi = ((uintptr_t)emb_data + emb_size) & ~mask;
-        if (hi > lo)
-            (void)munmap((void *)lo, (size_t)(hi - lo));
     }
     bind_imports();
     setup_teb();

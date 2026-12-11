@@ -408,9 +408,11 @@ export class Cdm {
           if (!r.ok) throw new Error(`failed to fetch guest binary: HTTP ${r.status}`);
           return new Uint8Array(await r.arrayBuffer());
         });
+    guestBytes = null;
 
-    const [factoryModule, rawGuest] = await Promise.all([factoryPromise, guestPromise]);
-    const elfBytes = await maybeGunzip(rawGuest);
+    let [factoryModule, rawGuest] = await Promise.all([factoryPromise, guestPromise]);
+    let elfBytes = await maybeGunzip(rawGuest);
+    rawGuest = null;
     const rpcBox = { rpc: null };
     const logs = [];
     const note = (s) => {
@@ -424,7 +426,8 @@ export class Cdm {
       printErr: note,
       preRun: [
         (m) => {
-          m.FS.writeFile(GUEST_PATH, elfBytes);
+          m.FS.writeFile(GUEST_PATH, elfBytes, { canOwn: true });
+          elfBytes = null;
           m.FS.chmod(GUEST_PATH, 0o755);
           m.FS.mkdir(RPC_DIR);
           m.ENV.VINE_NATIVE_FAULT = "1";
@@ -472,6 +475,10 @@ export class Cdm {
     rpcBox.rpc = rpc;
 
     const ready = await rpc.waitReady(startupTimeoutMs);
+    if (!useSingleThread) {
+      // In pthread mode main() runs on a worker; once ready, the ELF is mapped and /vine can be unlinked.
+      try { mod.FS.unlink(GUEST_PATH); } catch {}
+    }
     if (ready.event === "error") throw new Error(`vine_open failed: ${ready.error || "unknown error"}`);
     return new Cdm(rpc, ready, useSingleThread ? "wasm-st" : "wasm-web");
   }

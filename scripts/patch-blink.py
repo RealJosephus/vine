@@ -868,6 +868,792 @@ def patch_coop_threads(root: Path) -> None:
         tc.write_text(t, encoding="utf-8")
 
 
+def patch_wasm_memory(root: Path) -> None:
+    """Memory footprint optimizations for Wasm32 Blink:
+      1. Huge reserved PTEs (1 GiB / 2 MiB PAGE_PS | PAGE_RSRV) split lazily on commit/fault/unmap,
+         preventing a 32 GiB VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS) from allocating 64 MB of L1 page tables.
+      2. 4 KB-aligned slab allocation (posix_memalign) + intrusive page freelist on Emscripten,
+         eliminating 64 KB dlmalloc alignment holes (~25% tax) and per-page HostPage mallocs.
+      3. SysMadvise(MADV_DONTNEED / MADV_FREE) reclaiming anonymous private pages back to g_allocator.pages.
+      4. Header-only pread (64 KB) in CanEmulateImpl and LoadProgram for ELF binaries on Emscripten,
+         avoiding transient 22 MB full-file VfsMmap allocations during startup."""
+    # 1. machine.h: declare SplitHugeReservedPte and MadviseVirtual
+    mh = root / "blink" / "machine.h"
+    t = mh.read_text(encoding="utf-8")
+    if "SplitHugeReservedPte(" not in t:
+        old_decl = "int FreeVirtual(struct System *, i64, i64);"
+        assert old_decl in t
+        t = t.replace(
+            old_decl,
+            old_decl
+            + "\nu64 SplitHugeReservedPte(struct System *, u8 *, u64, int);\n"
+            + "int MadviseVirtual(struct System *, i64, i64, int);",
+            1,
+        )
+        mh.write_text(t, encoding="utf-8")
+
+    # 2. memorymalloc.c: intrusive freelist, 4 KB slabs, huge reserved PTEs, MadviseVirtual
+    mm = root / "blink" / "memorymalloc.c"
+    t = mm.read_text(encoding="utf-8")
+    if "SplitHugeReservedPte(" not in t:
+        # 2a. Wrap NewHostPage / FreeHostPage to avoid unused-function warnings on Emscripten
+        old_nhp = (
+            "static struct HostPage *NewHostPage(void) {\n"
+            "  return (struct HostPage *)malloc(sizeof(struct HostPage));\n"
+            "}\n\n"
+            "static void FreeHostPage(struct HostPage *hp) {\n"
+            "  free(hp);\n"
+            "}"
+        )
+        assert old_nhp in t
+        t = t.replace(old_nhp, "#ifndef __EMSCRIPTEN__\n" + old_nhp + "\n#endif", 1)
+
+        # 2b. Intrusive freelist in FreeAnonymousPage (caller always passes a zeroed 4 KB page)
+        old_fap = (
+            "void FreeAnonymousPage(struct System *s, u8 *page) {\n"
+            "  struct HostPage *h;\n"
+            "  unassert((h = NewHostPage()));\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  h->page = page;\n"
+            "  h->next = g_allocator.pages;\n"
+            "  g_allocator.pages = h;\n"
+            "  UNLOCK(&g_allocator.lock);\n"
+            "}"
+        )
+        assert old_fap in t
+        t = t.replace(
+            old_fap,
+            "void FreeAnonymousPage(struct System *s, u8 *page) {\n"
+            "#ifdef __EMSCRIPTEN__\n"
+            "  (void)s;\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  *(void **)page = g_allocator.pages;\n"
+            "  g_allocator.pages = (struct HostPage *)page;\n"
+            "  UNLOCK(&g_allocator.lock);\n"
+            "#else\n"
+            "  struct HostPage *h;\n"
+            "  unassert((h = NewHostPage()));\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  h->page = page;\n"
+            "  h->next = g_allocator.pages;\n"
+            "  g_allocator.pages = h;\n"
+            "  UNLOCK(&g_allocator.lock);\n"
+            "#endif\n"
+            "}",
+            1,
+        )
+
+        # 2c. 4 KB-aligned 256 KB slabs + intrusive freelist pop in AllocateAnonymousPage
+        old_aap = (
+            "u64 AllocateAnonymousPage(struct System *s) {\n"
+            "  u8 *page;\n"
+            "  size_t i, n;\n"
+            "  struct HostPage *h;\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  if ((h = g_allocator.pages)) {\n"
+            "    g_allocator.pages = h->next;\n"
+            "    UNLOCK(&g_allocator.lock);\n"
+            "    page = h->page;\n"
+            "    FreeHostPage(h);\n"
+            "    goto Finished;\n"
+            "  } else {\n"
+            "    UNLOCK(&g_allocator.lock);\n"
+            "  }\n"
+            "  n = 64;\n"
+            "  page = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,\n"
+            "                           MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0);\n"
+            "  if (!page)\n"
+            "    return -1;\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  for (i = n; i-- > 1;) {\n"
+            "    unassert((h = NewHostPage()));\n"
+            "    h->page = page + i * 4096;\n"
+            "    h->next = g_allocator.pages;\n"
+            "    g_allocator.pages = h;\n"
+            "  }\n"
+            "  UNLOCK(&g_allocator.lock);\n"
+            "Finished:"
+        )
+        assert old_aap in t
+        t = t.replace(
+            old_aap,
+            "u64 AllocateAnonymousPage(struct System *s) {\n"
+            "  u8 *page;\n"
+            "  size_t i, n;\n"
+            "#ifdef __EMSCRIPTEN__\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  if ((page = (u8 *)g_allocator.pages)) {\n"
+            "    g_allocator.pages = *(struct HostPage **)page;\n"
+            "    UNLOCK(&g_allocator.lock);\n"
+            "    *(void **)page = 0;\n"
+            "    goto Finished;\n"
+            "  } else {\n"
+            "    UNLOCK(&g_allocator.lock);\n"
+            "  }\n"
+            "  n = 64;\n"
+            "  if (posix_memalign((void **)&page, 4096, n * 4096))\n"
+            "    return -1;\n"
+            "  memset(page, 0, n * 4096);\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  for (i = n; i-- > 1;) {\n"
+            "    u8 *sub = page + i * 4096;\n"
+            "    *(void **)sub = g_allocator.pages;\n"
+            "    g_allocator.pages = (struct HostPage *)sub;\n"
+            "  }\n"
+            "  UNLOCK(&g_allocator.lock);\n"
+            "#else\n"
+            "  struct HostPage *h;\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  if ((h = g_allocator.pages)) {\n"
+            "    g_allocator.pages = h->next;\n"
+            "    UNLOCK(&g_allocator.lock);\n"
+            "    page = h->page;\n"
+            "    FreeHostPage(h);\n"
+            "    goto Finished;\n"
+            "  } else {\n"
+            "    UNLOCK(&g_allocator.lock);\n"
+            "  }\n"
+            "  n = 64;\n"
+            "  page = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,\n"
+            "                           MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0);\n"
+            "  if (!page)\n"
+            "    return -1;\n"
+            "  LOCK(&g_allocator.lock);\n"
+            "  for (i = n; i-- > 1;) {\n"
+            "    unassert((h = NewHostPage()));\n"
+            "    h->page = page + i * 4096;\n"
+            "    h->next = g_allocator.pages;\n"
+            "    g_allocator.pages = h;\n"
+            "  }\n"
+            "  UNLOCK(&g_allocator.lock);\n"
+            "#endif\n"
+            "Finished:",
+            1,
+        )
+
+        # 2d. FreeEmptyPageTables: treat PAGE_PS as a non-empty leaf
+        old_fept = (
+            "      if (pt & PAGE_V) {\n"
+            "        if (FreeEmptyPageTables(s, pt, level + 1)) {\n"
+            "          StorePte(mi + i * 8, 0);\n"
+            "        } else {\n"
+            "          isempty = false;\n"
+            "        }"
+        )
+        assert old_fept in t
+        t = t.replace(
+            old_fept,
+            "      if (pt & PAGE_V) {\n"
+            "        if (pt & PAGE_PS) {\n"
+            "          isempty = false;\n"
+            "        } else if (FreeEmptyPageTables(s, pt, level + 1)) {\n"
+            "          StorePte(mi + i * 8, 0);\n"
+            "        } else {\n"
+            "          isempty = false;\n"
+            "        }",
+            1,
+        )
+
+        # 2e. SplitHugeReservedPte right before RemoveVirtual
+        old_rv_hdr = (
+            "// removes page table entries. anonymous pages will be added to the\n"
+            "// system's free list. mug pages will be freed one by one. linear pages\n"
+            "// won't be freed, and will instead have their intervals pooled in the\n"
+            "// ranges data structure; the caller is responsible for freeing those.\n"
+            "static void RemoveVirtual("
+        )
+        assert old_rv_hdr in t
+        split_fn = (
+            "u64 SplitHugeReservedPte(struct System *s, u8 *mi, u64 pt, int level) {\n"
+            "  int i;\n"
+            "  u8 *table;\n"
+            "  u64 child_pt, fill;\n"
+            "  unassert(level == 30 || level == 21);\n"
+            "  unassert((pt & (PAGE_V | PAGE_PS | PAGE_RSRV)) == (PAGE_V | PAGE_PS | PAGE_RSRV));\n"
+            "  if ((child_pt = AllocatePageTable(s)) == (u64)-1) {\n"
+            '    WriteErrorString("mmap() crisis: ran out of page table memory\\n");\n'
+            "    exit(250);\n"
+            "  }\n"
+            "  table = GetPageAddress(s, child_pt, false);\n"
+            "  fill = (level == 30) ? pt : (pt & ~PAGE_PS);\n"
+            "  for (i = 0; i < 512; ++i) {\n"
+            "    StorePte(table + i * 8, fill);\n"
+            "  }\n"
+            "  if (CasPte(mi, pt, child_pt)) {\n"
+            "    return child_pt;\n"
+            "  }\n"
+            "  ClearPage(table);\n"
+            "  FreePageTable(s, table);\n"
+            "  return LoadPte(mi);\n"
+            "}\n\n"
+        )
+        t = t.replace(old_rv_hdr, split_fn + old_rv_hdr, 1)
+
+        # 2f. RemoveVirtual: handle PAGE_PS whole or partial unmap
+        old_rv_mid = (
+            "      pt = LoadPte(pp);\n"
+            "      if (i > 12 && !(pt & PAGE_V))\n"
+            "        break;\n"
+            "      if (i > 12)\n"
+            "        continue;"
+        )
+        assert old_rv_mid in t
+        t = t.replace(
+            old_rv_mid,
+            "      pt = LoadPte(pp);\n"
+            "      if (i > 12 && !(pt & PAGE_V))\n"
+            "        break;\n"
+            "      if (i > 12 && (pt & PAGE_PS)) {\n"
+            "        u64 span = (u64)1 << i;\n"
+            "        if (!(virt & (span - 1)) && (u64)(end - virt) >= span) {\n"
+            "          for (;;) {\n"
+            "            if (CasPte(pp, pt, 0)) {\n"
+            "              long npages = (long)(span >> 12);\n"
+            "              s->memstat.reserved -= npages;\n"
+            "              *address_space_was_mutated = true;\n"
+            "              *vss_delta -= npages;\n"
+            "              break;\n"
+            "            }\n"
+            "            pt = LoadPte(pp);\n"
+            "            if (!(pt & PAGE_V) || !(pt & PAGE_PS))\n"
+            "              break;\n"
+            "          }\n"
+            "          if (!(pt & PAGE_V) || (pt & PAGE_PS))\n"
+            "            break;\n"
+            "          continue;\n"
+            "        } else {\n"
+            "          pt = SplitHugeReservedPte(s, pp, pt, (int)i);\n"
+            "          if (!(pt & PAGE_V)) {\n"
+            "            virt &= ~(i64)(span - 1);\n"
+            "            break;\n"
+            "          }\n"
+            "          continue;\n"
+            "        }\n"
+            "      }\n"
+            "      if (i > 12)\n"
+            "        continue;",
+            1,
+        )
+
+        # 2g. ReserveVirtual: emit 1 GiB / 2 MiB PAGE_PS | PAGE_RSRV for pure anonymous non-file mappings
+        old_res_loop = (
+            "  // add pml4t entries ensuring intermediary tables exist\n"
+            "  for (result = virt, end = virt + size;;) {\n"
+            "    for (pt = s->cr3, level = 39; level >= 12; level -= 9) {\n"
+            "      ti = (virt >> level) & 511;\n"
+            "      mi = GetPageAddress(s, pt, level == 39) + ti * 8;\n"
+            "      if (level > 12) {\n"
+            "        pt = LoadPte(mi);\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          if ((pt = AllocatePageTable(s)) == -1) {\n"
+            '            WriteErrorString("mmap() crisis: ran out of page table memory\\n");\n'
+            "            exit(EXIT_FAILURE_MMAP_PANIC);\n"
+            "          }\n"
+            "          StorePte(mi, pt);\n"
+            "        }\n"
+            "        continue;\n"
+            "      }"
+        )
+        assert old_res_loop in t
+        t = t.replace(
+            old_res_loop,
+            "  bool can_huge = !HasLinearMapping() && fd == -1 && !shared && !(flags & PAGE_FILE);\n"
+            "  // add pml4t entries ensuring intermediary tables exist\n"
+            "  for (result = virt, end = virt + size;;) {\n"
+            "    for (pt = s->cr3, level = 39; level >= 12; level -= 9) {\n"
+            "      ti = (virt >> level) & 511;\n"
+            "      mi = GetPageAddress(s, pt, level == 39) + ti * 8;\n"
+            "      if (level > 12) {\n"
+            "        if (can_huge && (level == 30 || level == 21)) {\n"
+            "          u64 span = (u64)1 << level;\n"
+            "          if (!(virt & (span - 1)) && (u64)(end - virt) >= span) {\n"
+            "            pt = LoadPte(mi);\n"
+            "            if (!(pt & PAGE_V) && CasPte(mi, 0, flags | PAGE_PS | PAGE_V)) {\n"
+            "              if ((virt += (i64)span) >= end) {\n"
+            "                s->rss += rss_delta;\n"
+            "                s->vss += vss_delta;\n"
+            "                InvalidateSystem(s, !!rss_delta,\n"
+            "                                 executable_code_was_made_non_executable);\n"
+            "                return result;\n"
+            "              }\n"
+            "              break;\n"
+            "            }\n"
+            "          }\n"
+            "        }\n"
+            "        pt = LoadPte(mi);\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          if ((pt = AllocatePageTable(s)) == -1) {\n"
+            '            WriteErrorString("mmap() crisis: ran out of page table memory\\n");\n'
+            "            exit(EXIT_FAILURE_MMAP_PANIC);\n"
+            "          }\n"
+            "          StorePte(mi, pt);\n"
+            "        } else if (pt & PAGE_PS) {\n"
+            "          pt = SplitHugeReservedPte(s, mi, pt, (int)level);\n"
+            "        }\n"
+            "        continue;\n"
+            "      }",
+            1,
+        )
+
+        # 2h. FindVirtual: stop at PAGE_PS and advance aligned
+        old_fv = (
+            "      if (i == 12 || !(pt & PAGE_V))\n"
+            "        break;\n"
+            "    }\n"
+            "    got += (u64)1 << i;"
+        )
+        assert old_fv in t
+        t = t.replace(
+            old_fv,
+            "      if (i == 12 || !(pt & PAGE_V) || (pt & PAGE_PS))\n"
+            "        break;\n"
+            "    }\n"
+            "    got += ((u64)1 << i) - ((virt + got) & (((u64)1 << i) - 1));",
+            1,
+        )
+
+        # 2i. IsFullyMapped: accept PAGE_PS span
+        old_ifm = (
+            "      if (level > 12) {\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          return false;\n"
+            "        }\n"
+            "        continue;\n"
+            "      }"
+        )
+        assert old_ifm in t
+        t = t.replace(
+            old_ifm,
+            "      if (level > 12) {\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          return false;\n"
+            "        }\n"
+            "        if (pt & PAGE_PS) {\n"
+            "          u64 span = (u64)1 << level;\n"
+            "          virt = (virt & ~(i64)(span - 1)) + (i64)span;\n"
+            "          if (virt >= end) {\n"
+            "            return true;\n"
+            "          }\n"
+            "          break;\n"
+            "        }\n"
+            "        continue;\n"
+            "      }",
+            1,
+        )
+
+        # 2j. IsAnyAccessible & IsFullyUnmapped: handle PAGE_PS
+        old_iaa = (
+            "      } else if (i == 12) {\n"
+            "        if (pt & PAGE_U) {\n"
+            "          return true;\n"
+            "        }\n"
+            "        break;\n"
+            "      }"
+        )
+        assert old_iaa in t
+        t = t.replace(old_iaa, old_iaa.replace("i == 12", "i == 12 || (pt & PAGE_PS)"), 1)
+
+        old_ifu = (
+            "      } else if (i == 12) {\n"
+            "        return false;\n"
+            "      }"
+        )
+        assert old_ifu in t
+        t = t.replace(old_ifu, old_ifu.replace("i == 12", "i == 12 || (pt & PAGE_PS)"), 1)
+
+        # 2k. ProtectVirtual: update full PAGE_PS in place or split partial PAGE_PS lazily
+        old_pv_l = (
+            "      if (level > 12) {\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          goto MemoryDisappeared;\n"
+            "        }\n"
+            "        continue;\n"
+            "      }"
+        )
+        assert t.count(old_pv_l) == 2  # ProtectVirtual and SyncVirtual
+        t = t.replace(
+            old_pv_l,
+            "      if (level > 12) {\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          goto MemoryDisappeared;\n"
+            "        }\n"
+            "        if (pt & PAGE_PS) {\n"
+            "          u64 span = (u64)1 << level;\n"
+            "          if (!(virt & (span - 1)) && (u64)(end - virt) >= span) {\n"
+            "            if (!hostonly) {\n"
+            "              for (;;) {\n"
+            "                pt2 = (pt & ~(PAGE_U | PAGE_RW | PAGE_XD)) | key;\n"
+            "                if (CasPte(mi, pt, pt2)) {\n"
+            "                  if ((virt += (i64)span) >= end) {\n"
+            "                    goto FinishedCrawling;\n"
+            "                  }\n"
+            "                  break;\n"
+            "                }\n"
+            "                pt = LoadPte(mi);\n"
+            "                if (!(pt & PAGE_V)) {\n"
+            "                  goto MemoryDisappeared;\n"
+            "                }\n"
+            "                if (!(pt & PAGE_PS)) {\n"
+            "                  break;\n"
+            "                }\n"
+            "              }\n"
+            "              if (pt & PAGE_PS) {\n"
+            "                break;\n"
+            "              }\n"
+            "            } else {\n"
+            "              if ((virt += (i64)span) >= end) {\n"
+            "                goto FinishedCrawling;\n"
+            "              }\n"
+            "              break;\n"
+            "            }\n"
+            "          } else {\n"
+            "            pt = SplitHugeReservedPte(s, mi, pt, (int)level);\n"
+            "            if (!(pt & PAGE_V)) {\n"
+            "              goto MemoryDisappeared;\n"
+            "            }\n"
+            "            if (pt & PAGE_PS) {\n"
+            "              break;\n"
+            "            }\n"
+            "          }\n"
+            "        }\n"
+            "        continue;\n"
+            "      }",
+            1,
+        )
+        # Second occurrence is SyncVirtual: skip PAGE_PS reserved spans cleanly
+        t = t.replace(
+            old_pv_l,
+            "      if (level > 12) {\n"
+            "        if (!(pt & PAGE_V)) {\n"
+            "          goto MemoryDisappeared;\n"
+            "        }\n"
+            "        if (pt & PAGE_PS) {\n"
+            "          u64 span = (u64)1 << level;\n"
+            "          virt = (virt & ~(i64)(span - 1)) + (i64)span;\n"
+            "          if (virt >= end) {\n"
+            "            goto FinishedCrawling;\n"
+            "          }\n"
+            "          break;\n"
+            "        }\n"
+            "        continue;\n"
+            "      }",
+            1,
+        )
+
+        # 2l. FindGuestAddr: do not recurse into PAGE_PS huge reserved entries
+        old_fga = "} else if ((res = FindGuestAddr(s, hp, pte, lvl + 1, out_pte)) != -1) {"
+        assert old_fga in t
+        t = t.replace(
+            old_fga,
+            "} else if (pte & PAGE_PS) {\n"
+            "          continue;\n"
+            "        " + old_fga,
+            1,
+        )
+
+        # 2m. Add MadviseVirtual at end of memorymalloc.c
+        madv_fn = """
+int MadviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
+  u8 *mi;
+  u64 pt;
+  i64 ti, end, level;
+  bool reclaimed = false;
+  bool executable_code_was_made_non_executable = false;
+  (void)advice;
+  if (HasLinearMapping()) {
+    return 0;
+  }
+  if (!IsValidAddrSize(virt, size)) {
+    return einval();
+  }
+  for (end = virt + size; virt < end;) {
+    for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
+      ti = (virt >> level) & 511;
+      mi = GetPageAddress(s, pt, level == 39) + ti * 8;
+      pt = LoadPte(mi);
+      if (level > 12) {
+        if (!(pt & PAGE_V) || (pt & PAGE_PS)) {
+          u64 span = (u64)1 << level;
+          virt = (virt & ~(i64)(span - 1)) + (i64)span;
+          break;
+        }
+        continue;
+      }
+      for (;;) {
+        if ((pt & (PAGE_V | PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_RSRV | PAGE_FILE)) ==
+            (PAGE_V | PAGE_HOST)) {
+          u64 rsrv_pt;
+          for (;;) {
+            if (pt & PAGE_LOCKS) {
+              WaitForPageToNotBeLocked(s, virt, mi);
+            } else {
+              rsrv_pt = (pt & ~(PAGE_TA | PAGE_HOST | PAGE_LOCKS)) | PAGE_RSRV;
+              if (CasPte(mi, pt, rsrv_pt)) {
+                u8 *page = FindHostPage(pt);
+                if (!(pt & PAGE_XD))
+                  executable_code_was_made_non_executable = true;
+                s->memstat.committed -= 1;
+                s->memstat.reserved += 1;
+                s->rss -= 1;
+                ClearPage(page);
+                FreeAnonymousPage(s, page);
+                reclaimed = true;
+                break;
+              }
+            }
+            pt = LoadPte(mi);
+            if ((pt & (PAGE_V | PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_RSRV | PAGE_FILE)) !=
+                (PAGE_V | PAGE_HOST)) {
+              break;
+            }
+          }
+        }
+        if ((virt += 4096) >= end) {
+          goto DoneMadvise;
+        }
+        if (++ti == 512)
+          break;
+        pt = LoadPte((mi += 8));
+      }
+    }
+  }
+DoneMadvise:
+  if (reclaimed) {
+    InvalidateSystem(s, true, executable_code_was_made_non_executable);
+  }
+  return 0;
+}
+"""
+        t = t + madv_fn
+        mm.write_text(t, encoding="utf-8")
+
+    # 3. memory.c: lazy-split huge PAGE_RSRV on fault, and never commit PROT_NONE PAGE_RSRV
+    mc = root / "blink" / "memory.c"
+    t = mc.read_text(encoding="utf-8")
+    if "SplitHugeReservedPte(" not in t:
+        old_ps = (
+            "    if ((entry & PAGE_PS) && level > 12) {\n"
+            "      // huge (1 GiB or 2 MiB) page; \"rewrite\" the TLB copy of the page table\n"
+            "      // entry, to point to the 4 KiB subpage being accessed\n"
+            "      // TODO: if partial TLB flushes are implemented in the future, we will\n"
+            "      // also need to somehow record the original huge page size in the TLB,\n"
+            "      // so we can correctly invalidate all TLB entries for the huge page\n"
+            "      u64 submask = ((u64)1 << level) - 4096;\n"
+            "      entry &= ~submask;\n"
+            "      entry |= page & submask;\n"
+            "      break;\n"
+            "    }\n"
+            "  } while ((level -= 9) >= 12);\n"
+            "  if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {\n"
+            "    return 0;\n"
+            "  }"
+        )
+        assert old_ps in t
+        t = t.replace(
+            old_ps,
+            "    if ((entry & PAGE_PS) && level > 12) {\n"
+            "      if (entry & PAGE_RSRV) {\n"
+            "        if (!(entry & PAGE_U)) {\n"
+            "          return entry;\n"
+            "        }\n"
+            "        if (m->nofault) {\n"
+            "          m->segvcode = SEGV_MAPERR_LINUX;\n"
+            "          errno = ENOBUFS;\n"
+            "          return 0;\n"
+            "        }\n"
+            "        entry = SplitHugeReservedPte(m->system, pslot, entry, (int)level);\n"
+            "        if (!(entry & PAGE_V))\n"
+            "          goto MapError;\n"
+            "        if (entry & PAGE_PS)\n"
+            "          goto TryAgain;\n"
+            "        continue;\n"
+            "      }\n"
+            "      u64 submask = ((u64)1 << level) - 4096;\n"
+            "      entry &= ~submask;\n"
+            "      entry |= page & submask;\n"
+            "      break;\n"
+            "    }\n"
+            "  } while ((level -= 9) >= 12);\n"
+            "  if (entry & PAGE_RSRV) {\n"
+            "    if (!(entry & PAGE_U)) {\n"
+            "      return entry;\n"
+            "    }\n"
+            "    if (!(entry = HandlePageFault(m, pslot, entry))) {\n"
+            "      return 0;\n"
+            "    }\n"
+            "  }",
+            1,
+        )
+        mc.write_text(t, encoding="utf-8")
+
+    # 4. pml4t.c: handle PAGE_PS in FindContiguousMemoryRangesImpl
+    pm = root / "blink" / "pml4t.c"
+    t = pm.read_text(encoding="utf-8")
+    if "entry & PAGE_PS" not in t:
+        old_pm = (
+            "    if (level == 12) {\n"
+            "      if (ranges->i && page == ranges->p[ranges->i - 1].b) {\n"
+            "        ranges->p[ranges->i - 1].b += 4096;\n"
+            "      } else {\n"
+            "        AppendContiguousMemoryRange(ranges, page, page + 4096);\n"
+            "      }"
+        )
+        assert old_pm in t
+        t = t.replace(
+            old_pm,
+            "    if (level == 12 || (entry & PAGE_PS)) {\n"
+            "      i64 span = (i64)1 << level;\n"
+            "      if (ranges->i && page == ranges->p[ranges->i - 1].b) {\n"
+            "        ranges->p[ranges->i - 1].b += span;\n"
+            "      } else {\n"
+            "        AppendContiguousMemoryRange(ranges, page, page + span);\n"
+            "      }",
+            1,
+        )
+        pm.write_text(t, encoding="utf-8")
+
+    # 5. syscall.c: wire SysMadvise(MADV_DONTNEED / MADV_FREE) -> MadviseVirtual
+    sc = root / "blink" / "syscall.c"
+    t = sc.read_text(encoding="utf-8")
+    if "MadviseVirtual(" not in t:
+        m_ma = re.search(
+            r"static int SysMadvise\(struct Machine \*m, i64 addr, u64 len, int advice\) \{.*?\n\}",
+            t,
+            flags=re.S,
+        )
+        assert m_ma is not None
+        t = (
+            t[: m_ma.start()]
+            + "static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {\n"
+            + "  if (advice == 4 /* MADV_DONTNEED */ || advice == 8 /* MADV_FREE */) {\n"
+            + "    int rc;\n"
+            + "    if (!len)\n"
+            + "      return 0;\n"
+            + "    if (len > (u64)INT64_MAX - 4095)\n"
+            + "      return einval();\n"
+            + "    BEGIN_NO_PAGE_FAULTS;\n"
+            + "    LOCK(&m->system->mmap_lock);\n"
+            + "    rc = MadviseVirtual(m->system, addr, (i64)ROUNDUP(len, 4096), advice);\n"
+            + "    UNLOCK(&m->system->mmap_lock);\n"
+            + "    END_NO_PAGE_FAULTS;\n"
+            + "    return rc;\n"
+            + "  }\n"
+            + "  return 0;\n"
+            + "}"
+            + t[m_ma.end() :]
+        )
+        sc.write_text(t, encoding="utf-8")
+
+    # 6. loader.c: avoid full-file 22 MB VfsMmap in CanEmulateImpl and LoadProgram on Emscripten
+    ld = root / "blink" / "loader.c"
+    t = ld.read_text(encoding="utf-8")
+    if "map_is_hdr" not in t:
+        old_ce = (
+            "  img = VfsMmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);\n"
+            "  VfsClose(fd);\n"
+            "  if (img == MAP_FAILED)\n"
+            "    goto CantEmulate;\n"
+            "  res = !!CanEmulateData(m, prog, argv, isfirst, (char *)img, st.st_size);\n"
+            "  unassert(!VfsMunmap(img, st.st_size));\n"
+            "  return res;"
+        )
+        assert old_ce in t
+        t = t.replace(
+            old_ce,
+            "#ifdef __EMSCRIPTEN__\n"
+            "  {\n"
+            "    size_t hdrlen = (size_t)MIN((u64)st.st_size, (u64)65536);\n"
+            "    img = malloc(hdrlen);\n"
+            "    if (!img) {\n"
+            "      VfsClose(fd);\n"
+            "      goto CantEmulate;\n"
+            "    }\n"
+            "    size_t got = 0;\n"
+            "    while (got < hdrlen) {\n"
+            "      ssize_t r = pread(fd, (char *)img + got, hdrlen - got, (off_t)got);\n"
+            "      if (r <= 0)\n"
+            "        break;\n"
+            "      got += (size_t)r;\n"
+            "    }\n"
+            "    VfsClose(fd);\n"
+            "    res = !!CanEmulateData(m, prog, argv, isfirst, (char *)img, got);\n"
+            "    free(img);\n"
+            "    return res;\n"
+            "  }\n"
+            "#else\n"
+            + old_ce
+            + "\n#endif",
+            1,
+        )
+
+        old_lp_vars = "  size_t mapsize;\n  bool execstack;"
+        assert old_lp_vars in t
+        t = t.replace(old_lp_vars, "  size_t mapsize;\n  bool map_is_hdr;\n  bool execstack;", 1)
+
+        old_lp_map = (
+            "    if ((fd = VfsOpen(AT_FDCWD, prog, O_RDONLY, 0)) == -1 ||\n"
+            "        VfsFstat(fd, &st) == -1 || CheckExecutableFile(m, prog, &st) == -1 ||\n"
+            '        (map = Mmap(0, (mapsize = st.st_size), PROT_READ | PROT_WRITE,\n'
+            '                    MAP_PRIVATE, fd, 0, "loader")) == MAP_FAILED) {'
+        )
+        assert old_lp_map in t
+        t = t.replace(
+            old_lp_map,
+            "    map_is_hdr = false;\n"
+            "    map = MAP_FAILED;\n"
+            "    if ((fd = VfsOpen(AT_FDCWD, prog, O_RDONLY, 0)) != -1 &&\n"
+            "        VfsFstat(fd, &st) != -1 && CheckExecutableFile(m, prog, &st) != -1) {\n"
+            "      mapsize = st.st_size;\n"
+            "#ifdef __EMSCRIPTEN__\n"
+            "      if (!HasLinearMapping() && !IsBinFile(prog) && mapsize > 65536) {\n"
+            "        size_t hdrlen = 65536;\n"
+            "        u8 *hdr = (u8 *)malloc(hdrlen);\n"
+            "        if (hdr) {\n"
+            "          size_t got = 0;\n"
+            "          while (got < hdrlen) {\n"
+            "            ssize_t r = pread(fd, hdr + got, hdrlen - got, (off_t)got);\n"
+            "            if (r <= 0)\n"
+            "              break;\n"
+            "            got += (size_t)r;\n"
+            "          }\n"
+            '          if (got >= sizeof(Elf64_Ehdr_) && READ32(hdr) == READ32("\\177ELF")) {\n'
+            "            Elf64_Ehdr_ *eh = (Elf64_Ehdr_ *)hdr;\n"
+            "            u64 phend = Read64(eh->phoff) + (u64)Read16(eh->phentsize) * Read16(eh->phnum);\n"
+            "            bool ok = phend <= got;\n"
+            "            for (unsigned pi = 0; ok && pi < Read16(eh->phnum); ++pi) {\n"
+            "              Elf64_Phdr_ *ph = (Elf64_Phdr_ *)(hdr + Read64(eh->phoff) + (u64)Read16(eh->phentsize) * pi);\n"
+            "              if (Read32(ph->type) == PT_INTERP_ &&\n"
+            "                  Read64(ph->offset) + Read64(ph->filesz) > got) {\n"
+            "                ok = false;\n"
+            "              }\n"
+            "            }\n"
+            "            if (ok) {\n"
+            "              map = hdr;\n"
+            "              map_is_hdr = true;\n"
+            "            }\n"
+            "          }\n"
+            "          if (!map_is_hdr)\n"
+            "            free(hdr);\n"
+            "        }\n"
+            "      }\n"
+            "#endif\n"
+            "      if (map == MAP_FAILED) {\n"
+            '        map = Mmap(0, mapsize, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0, "loader");\n'
+            "      }\n"
+            "    }\n"
+            "    if (map == MAP_FAILED) {",
+            1,
+        )
+
+        old_lp_unmap = "unassert(!VfsMunmap(map, mapsize));"
+        assert t.count(old_lp_unmap) == 2
+        t = t.replace(
+            old_lp_unmap,
+            "if (map_is_hdr) { free(map); } else { unassert(!VfsMunmap(map, mapsize)); }",
+        )
+        ld.write_text(t, encoding="utf-8")
+
+
 def patch_wasm(root: Path) -> None:
     # Without a JIT, Blink decodes through a tiny 512-entry direct-mapped decode cache; large guest
     # loops (the CDM) thrash it and re-decode constantly. Grow it (power of two) to keep hot code decoded.
@@ -881,6 +1667,8 @@ def patch_wasm(root: Path) -> None:
 
     if os.environ.get("VINE_BLINK_FAST", "1") != "0":
         patch_wasm_fast(root, entries)
+
+    patch_wasm_memory(root)
 
     patch_coop_threads(root)
 
