@@ -1,10 +1,12 @@
 #!/usr/bin/env sh
 set -eu
 
-# Build the portable self-contained 3-file WebAssembly runtime bundle:
-#   <OUT_DIR>/blink.js
-#   <OUT_DIR>/blink.wasm
-#   <OUT_DIR>/vine-x86_64-musl  (static ELF with embedded CDM, zero sysroot / zero external DLL)
+# Build the portable self-contained WebAssembly runtime bundle:
+#   <OUT_DIR>/blink.js + blink.wasm         (Node.js + NODERAWFS + pthreads)
+#   <OUT_DIR>/blink-web.js + blink-web.wasm (Browser ES module + MEMFS + pthreads, COOP/COEP)
+#   <OUT_DIR>/blink-st.js + blink-st.wasm   (Single-threaded cooperative ES module, zero COOP/COEP/SAB:
+#                                            plain web, Firefox extensions, MV3 SW, Cloudflare Workers)
+#   <OUT_DIR>/vine-x86_64-musl              (static ELF with embedded CDM)
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT_ARG="${1:-$ROOT/build/wasm}"
@@ -48,8 +50,29 @@ mkdir -p "$BLINK_DIR/o/wasm/blink"
         -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB \
         -sALLOW_TABLE_GROWTH=1 -sEXIT_RUNTIME=1 -sENVIRONMENT=web,worker \
         -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createBlink \
-        -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV \
+        -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8 \
         "$BLINK_DIR"/o/wasm/blink/*.o -o "$OUT_DIR/blink-web.js"
+
+    # Single-threaded cooperative flavour: NO -pthread, NO SharedArrayBuffer, NO COOP/COEP required.
+    # Runs in plain web pages, Firefox extensions, Chrome MV3 Service Workers, Node.js, and Cloudflare Workers.
+    mkdir -p "$BLINK_DIR/o/wasm-st/blink"
+    printf '%s\n' $SRCS | xargs -P "$(nproc 2>/dev/null || echo 4)" -I{} \
+        emcc $WASM_OPT -flto -DNDEBUG -DDISABLE_THREADS -DVINE_COOP_THREADS $WASM_SIMD \
+            -fwasm-exceptions -sSUPPORT_LONGJMP=wasm $WASM_CFLAGS \
+            -D_FILE_OFFSET_BITS=64 -D_DEFAULT_SOURCE -D_BSD_SOURCE -D_GNU_SOURCE \
+            -U_FORTIFY_SOURCE -iquote. \
+            -DCONFIG_ARGUMENTS='""' -DBUILD_TOOLCHAIN='"emcc"' -DBUILD_TIMESTAMP='"build"' \
+            -DBLINK_COMMITS='"1"' -DBLINK_UNAME_V='"wasm-st"' -DBLINK_GITSHA='"0"' -DBUILD_MODE='"wasm-st"' \
+            -c {} -o "$BLINK_DIR/o/wasm-st/{}.o"
+    emcc $WASM_OPT -flto -DNDEBUG -DDISABLE_THREADS -DVINE_COOP_THREADS $WASM_SIMD \
+        -fwasm-exceptions -sSUPPORT_LONGJMP=wasm $WASM_CFLAGS $WASM_LDFLAGS \
+        -sSTACK_SIZE=512KB \
+        -sINITIAL_MEMORY=32MB -sALLOW_MEMORY_GROWTH=1 -sMEMORY_GROWTH_GEOMETRIC_CAP=4MB -sMAXIMUM_MEMORY=1GB \
+        -sALLOW_TABLE_GROWTH=1 -sEXIT_RUNTIME=0 -sENVIRONMENT=web,webview,worker \
+        -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createBlinkSt \
+        -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8 \
+        -sEXPORTED_FUNCTIONS=_main,_vine_st_step,_vine_st_exit_code \
+        "$BLINK_DIR"/o/wasm-st/blink/*.o -o "$OUT_DIR/blink-st.js"
 )
 
 if command -v docker >/dev/null 2>&1; then
@@ -69,4 +92,4 @@ else
     )
 fi
 
-ls -lh "$OUT_DIR/blink.js" "$OUT_DIR/blink.wasm" "$OUT_DIR/blink-web.js" "$OUT_DIR/blink-web.wasm" "$OUT_DIR/vine-x86_64-musl"
+ls -lh "$OUT_DIR/blink.js" "$OUT_DIR/blink.wasm" "$OUT_DIR/blink-web.js" "$OUT_DIR/blink-web.wasm" "$OUT_DIR/blink-st.js" "$OUT_DIR/blink-st.wasm" "$OUT_DIR/vine-x86_64-musl"

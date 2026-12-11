@@ -10,24 +10,45 @@ on:
         description: which platform to run
         type: choice
         default: all
-        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64, browser, extension, wasm-bench]
+        options: [all, node-wasm, windows, wine, macos, native, alpine, distros, linux-arm64, browser, extension, extension-firefox, cloudflare, wasm-bench]
 
 jobs:
   wasm-build:
     name: build universal wasm runtime (blink.wasm + embedded CDM)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm' || inputs.target == 'macos' || inputs.target == 'browser' || inputs.target == 'extension'
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'node-wasm' || inputs.target == 'macos' || inputs.target == 'browser' || inputs.target == 'extension' || inputs.target == 'extension-firefox' || inputs.target == 'cloudflare'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: mymindstorm/setup-emsdk@v14
-      - name: Build portable 3-file WebAssembly runtime bundle
+      - name: Build portable WebAssembly runtime bundle (pthread + single-threaded)
         run: sh scripts/build-wasm-runtime.sh build/wasm
-      - name: Smoke test blink.wasm and self-contained embedded CDM binary
+      - name: Smoke test blink.wasm and blink-st.wasm with self-contained embedded CDM
         run: |
           rm -f vendor/widevinecdm.dll
           timeout 15 node build/wasm/blink.js -v
           timeout 15 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl aes
           timeout 180 env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/test_vine-x86_64-musl
+          timeout 120 node --input-type=module -e '
+            import fs from "node:fs";
+            import createBlinkSt from "./build/wasm/blink-st.js";
+            const bin = fs.readFileSync("./build/wasm/test_vine-x86_64-musl");
+            const wasmBytes = fs.readFileSync("./build/wasm/blink-st.wasm");
+            const mod = await createBlinkSt({
+              instantiateWasm: (imports, recv) => {
+                WebAssembly.instantiate(wasmBytes, imports).then((r) => recv(r.instance, r.module));
+                return {};
+              },
+              arguments: ["-m", "/test_vine"],
+              preRun: [(m) => {
+                m.FS.writeFile("/test_vine", bin);
+                m.FS.chmod("/test_vine", 0o755);
+                m.ENV.VINE_NATIVE_FAULT = "1";
+              }],
+            });
+            const rc = mod._vine_st_exit_code();
+            if (rc !== 0) { console.error("blink-st test_vine rc=", rc); process.exit(1); }
+            console.log("blink-st test_vine OK");
+          '
       - name: Upload universal Wasm runtime bundle
         uses: actions/upload-artifact@v4
         with:
@@ -37,6 +58,8 @@ jobs:
             build/wasm/blink.wasm
             build/wasm/blink-web.js
             build/wasm/blink-web.wasm
+            build/wasm/blink-st.js
+            build/wasm/blink-st.wasm
             build/wasm/vine-x86_64-musl
 
   node-wasm:
@@ -96,34 +119,72 @@ jobs:
           node-version: "24"
       - name: Build wasm runtime with dynamic Wasm JIT
         run: sh scripts/build-wasm-runtime.sh build/wasm
-      - name: Paired timing (no_jit vs wasm_jit, 2 rounds)
+      - name: Paired timing (pthread vs single-thread, no-jit vs wasm-jit)
         timeout-minutes: 20
         run: |
           rm -f vendor/widevinecdm.dll
           lscpu | grep -E 'Model name|^CPU\(s\)' || true
-          for round in 1 2; do
-            for mode in no_jit wasm_jit; do
-              mkdir -p out/$mode
-              if [ "$mode" = "no_jit" ]; then
-                export BLINK_NO_WASM_JIT=1 BLINK_WASM_JIT_STATS=0
-              else
-                export BLINK_NO_WASM_JIT=0 BLINK_WASM_JIT_STATS=1
-              fi
-              start=$(date +%s%3N)
-              python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$mode -- \
-                env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl extract \
-                --pssh-file out/$mode/pssh.bin --request-file out/$mode/license-request.bin \
-                --license-file out/$mode/license-response.bin \
-                --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$mode > out/$mode/log.txt 2>&1
-              end=$(date +%s%3N)
-              ms=$((end-start))
-              stats=$(grep '^stats' out/$mode/log.txt || true)
-              wjit=$(grep '\[wjit\] SUMMARY' out/$mode/log.txt | tail -1 || grep '\[wjit\]' out/$mode/log.txt | tail -3 | tr '\n' ' ' || true)
-              echo "BENCH round=$round mode=$mode wall_ms=$ms $stats $wjit" | tee -a "$GITHUB_STEP_SUMMARY"
-              if [ "$round" = "1" ] && [ "$mode" = "wasm_jit" ]; then
-                grep '\[wjit\]' out/$mode/log.txt | tail -25 || true
-              fi
-            done
+          for mode in pthread_no_jit pthread_jit st_no_jit st_jit; do
+            mkdir -p out/$mode
+            start=$(date +%s%3N)
+            case "$mode" in
+              pthread_no_jit)
+                BLINK_NO_WASM_JIT=1 BLINK_WASM_JIT_STATS=0 python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$mode -- \
+                  env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl extract \
+                  --pssh-file out/$mode/pssh.bin --request-file out/$mode/license-request.bin \
+                  --license-file out/$mode/license-response.bin \
+                  --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$mode > out/$mode/log.txt 2>&1
+                ;;
+              pthread_jit)
+                BLINK_NO_WASM_JIT=0 BLINK_WASM_JIT_STATS=1 python3 tests/license_bridge.py tests/vectors/axinom-cmaf-h264-singlekey out/$mode -- \
+                  env VINE_NATIVE_FAULT=1 node build/wasm/blink.js -m build/wasm/vine-x86_64-musl extract \
+                  --pssh-file out/$mode/pssh.bin --request-file out/$mode/license-request.bin \
+                  --license-file out/$mode/license-response.bin \
+                  --expect 15b2aaf906ebec6309d40f91289127b8 --out-dir out/$mode > out/$mode/log.txt 2>&1
+                ;;
+              st_no_jit|st_jit)
+                NOJIT=0
+                STATS=1
+                if [ "$mode" = "st_no_jit" ]; then NOJIT=1; STATS=0; fi
+                NOJIT=$NOJIT STATS=$STATS node --input-type=module -e '
+                  import fs from "node:fs";
+                  import path from "node:path";
+                  import { pathToFileURL } from "node:url";
+                  import { Cdm, postLicense, fromBase64 } from "./bindings/web/src/index.mjs";
+                  const vec = JSON.parse(fs.readFileSync("tests/vectors/axinom-cmaf-h264-singlekey/vector.json", "utf8"));
+                  const guestBytes = fs.readFileSync("build/wasm/vine-x86_64-musl");
+                  const wasmBinary = fs.readFileSync("build/wasm/blink-st.wasm");
+                  const t0 = Date.now();
+                  const cdm = await Cdm.open({
+                    mode: "single-thread",
+                    blinkStUrl: pathToFileURL(path.resolve("build/wasm/blink-st.js")).href,
+                    wasmBinary,
+                    guestBytes,
+                    noJit: process.env.NOJIT === "1",
+                    env: { BLINK_WASM_JIT_STATS: process.env.STATS || "0" },
+                    onLog: (l) => console.log(l),
+                  });
+                  try {
+                    const s = await cdm.openSession();
+                    const chal = await s.challenge(fromBase64(vec.pssh));
+                    const lic = await postLicense(vec.licenseUrl, chal, { token: vec.token });
+                    await s.update(lic);
+                    const r = await s.extractKey();
+                    console.log(`stats       : calls=${r.coreCalls} steps=${r.stepsUsed} verify=${r.verifyOk}/${r.verifyOk + r.verifyBad} extract=${r.extractMs}ms total=${Date.now() - t0}ms heapMB=${(cdm.wasmHeapBytes / 1048576).toFixed(1)}`);
+                    if (r.keyHex !== "15b2aaf906ebec6309d40f91289127b8" || r.verifyBad !== 0) process.exit(1);
+                    await s.close();
+                  } finally { await cdm.close(); }
+                ' > out/$mode/log.txt 2>&1
+                ;;
+            esac
+            end=$(date +%s%3N)
+            ms=$((end-start))
+            stats=$(grep '^stats' out/$mode/log.txt || true)
+            wjit=$(grep '\[wjit\] SUMMARY' out/$mode/log.txt | tail -1 || true)
+            echo "BENCH mode=$mode wall_ms=$ms $stats $wjit" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$mode" = "pthread_jit" ] || [ "$mode" = "st_jit" ]; then
+              grep '\[wjit\]' out/$mode/log.txt | tail -20 || true
+            fi
           done
           echo "::notice title=wasm-bench::$(tr '\n' '; ' < "$GITHUB_STEP_SUMMARY")"
   browser:
@@ -161,7 +222,7 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npx playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} ${{ matrix.channel || matrix.browser }}
-      - name: Browser E2E (cross-origin isolated page, blink-web.wasm, live CDM)
+      - name: Browser E2E (COOP/COEP pthreads + plain non-COOP Web Worker/proxy/gzip, live CDM)
         timeout-minutes: 30
         working-directory: tests/browser
         shell: bash
@@ -194,11 +255,67 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npx playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
-      - name: MV3 extension E2E (extension page + offscreen document, live CDM)
+      - name: MV3 extension E2E (page + offscreen + direct service worker, live CDM)
         timeout-minutes: 40
         working-directory: tests/browser
         shell: bash
         run: node run-extension.mjs
+  extension-firefox:
+    name: extension (${{ matrix.os }}, firefox WebExtension)
+    needs: wasm-build
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'extension-firefox'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download universal Wasm runtime bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vine-wasm-runtime
+          path: build/wasm
+      - name: Install Selenium WebDriver
+        working-directory: tests/browser
+        shell: bash
+        run: npm install --no-audit --no-fund
+      - name: Firefox extension E2E (no COOP/COEP, single-thread blink-st, worker + page)
+        timeout-minutes: 30
+        working-directory: tests/browser
+        shell: bash
+        run: node run-firefox-extension.mjs
+  cloudflare:
+    name: cloudflare workers (${{ matrix.os }}, workerd)
+    needs: wasm-build
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'cloudflare'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download universal Wasm runtime bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: vine-wasm-runtime
+          path: build/wasm
+      - name: Install Miniflare (workerd)
+        working-directory: tests/cloudflare
+        shell: bash
+        run: npm install --no-audit --no-fund
+      - name: Cloudflare Workers E2E (workerd isolate, precompiled blink-st.wasm, live CDM)
+        timeout-minutes: 20
+        working-directory: tests/cloudflare
+        shell: bash
+        run: node run.mjs
   windows:
     name: windows (${{ matrix.os }}, py${{ matrix.python }})
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'

@@ -1,0 +1,16 @@
+name = "vine-worker"
+main = "worker.mjs"
+compatibility_date = "2025-01-01"
+
+[limits]
+cpu_ms = 300000
+
+[[rules]]
+type = "ESModule"
+globs = ["**/*.mjs", "**/*.js"]
+fallthrough = false
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = false

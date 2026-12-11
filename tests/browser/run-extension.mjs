@@ -1,6 +1,5 @@
 // Loads tests/extension as an unpacked MV3 extension in Playwright's Chromium and runs the live CDM flow
-// both in an extension page and in an offscreen document. Host permissions in the manifest allow the
-// cross-origin license request without CORS support on the server.
+// in an extension page (pthreads), an offscreen document (pthreads), and directly in the MV3 service worker (blink-st).
 import { chromium } from "playwright";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const EXPECTED_KEY = "15b2aaf906ebec6309d40f91289127b8";
-const modes = (process.env.EXT_MODES || "page,offscreen").split(",");
+const modes = (process.env.EXT_MODES || "page,offscreen,sw").split(",").filter(Boolean);
 const budgetMs = Number(process.env.VINE_BROWSER_TIMEOUT_MS || 20 * 60_000);
 
 const extDir = path.join(ROOT, "build", "extension");
@@ -25,7 +24,7 @@ fs.copyFileSync(
   path.join(ROOT, "tests/vectors/axinom-cmaf-h264-singlekey/vector.json"),
   path.join(extDir, "vector.json")
 );
-for (const f of ["blink-web.js", "blink-web.wasm", "vine-x86_64-musl"]) {
+for (const f of ["blink-web.js", "blink-web.wasm", "blink-st.js", "blink-st.wasm", "vine-x86_64-musl"]) {
   fs.copyFileSync(path.join(ROOT, "build/wasm", f), path.join(extDir, f));
 }
 
@@ -54,9 +53,14 @@ for (const mode of modes) {
       new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out after ${budgetMs}ms`)), budgetMs)),
     ]);
     console.log(`result[${mode}]: ${JSON.stringify(result)} wall=${Math.round((Date.now() - started) / 1000)}s`);
-    console.log(`::notice title=vine-extension-result::${mode} ${JSON.stringify(result)}`);
+    console.log(
+      `::notice title=vine-extension-${mode}::backend=${result.backend} totalMs=${result.totalMs} phases=${JSON.stringify(result.phasesMs)}`
+    );
     if (result.keyHex !== EXPECTED_KEY || result.verifyBad !== 0 || result.aes !== true) {
       throw new Error(`unexpected result: ${JSON.stringify(result)}`);
+    }
+    if (mode === "sw" && result.backend !== "wasm-st") {
+      throw new Error(`expected wasm-st in SW mode, got ${result.backend}`);
     }
     console.log(`extension e2e OK (${mode})`);
   } catch (err) {

@@ -4,11 +4,15 @@ export function fromBase64(b64: string): Uint8Array;
 
 export interface EnvironmentInfo {
   isExtension: boolean;
+  isServiceWorker: boolean;
+  isWebWorker: boolean;
+  isCloudflareWorker: boolean;
   crossOriginIsolated: boolean;
   sharedArrayBuffer: boolean;
   pthreadsSupported: boolean;
   wasmDynamicCompile: boolean;
-  corsMode: "extension-host-permissions" | "web-cors-or-proxy";
+  recommendedMode: "pthread" | "single-thread";
+  corsMode: "extension-host-permissions" | "serverless-server-side" | "web-cors-or-proxy";
 }
 
 export function detectEnvironment(): EnvironmentInfo;
@@ -29,13 +33,18 @@ export function postLicense(
 ): Promise<Uint8Array>;
 
 export interface CdmOpenOptions {
-  blinkUrl: string;
+  mode?: "auto" | "single-thread" | "pthread";
+  blinkUrl?: string;
+  blinkStUrl?: string;
+  blinkFactory?: (opts: Record<string, unknown>) => Promise<unknown>;
   guestUrl?: string;
   guestBytes?: Uint8Array | ArrayBuffer;
   wasmBinary?: Uint8Array | ArrayBuffer;
+  wasmModule?: WebAssembly.Module;
   locateFile?: (path: string, prefix: string) => string;
   env?: Record<string, string>;
   noJit?: boolean;
+  stepQuanta?: number;
   onLog?: (line: string) => void;
   startupTimeoutMs?: number;
 }
@@ -72,10 +81,11 @@ export class Session {
 }
 
 export class Cdm {
-  readonly backend: "wasm-web";
+  readonly backend: "wasm-web" | "wasm-st";
   readonly host: string;
   readonly version: string;
   readonly base: string;
+  readonly wasmHeapBytes: number;
 
   static open(options: CdmOpenOptions): Promise<Cdm>;
   aesSelfTest(): Promise<boolean>;

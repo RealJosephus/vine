@@ -1,18 +1,44 @@
-// Shared end-to-end flow used by the web-page test and the extension test.
-import { Cdm, postLicense, fromBase64 } from "../../bindings/web/src/index.mjs";
+// Shared end-to-end flow used by web-page, Web Worker, extension, and serverless tests.
+import { Cdm, detectEnvironment, postLicense, fromBase64 } from "../../bindings/web/src/index.mjs";
 
-export async function runVectorE2E({ blinkUrl, guestUrl, vectorUrl, licenseUrl, log = console.log }) {
+export async function runVectorE2E({
+  mode = "auto",
+  blinkUrl,
+  blinkStUrl,
+  blinkFactory,
+  guestUrl,
+  guestBytes,
+  wasmModule,
+  vectorUrl,
+  vector,
+  licenseUrl,
+  noJit = false,
+  stepQuanta,
+  log = console.log,
+}) {
   const t0 = performance.now();
   const phases = {};
   const mark = (name) => {
     phases[name] = Math.round(performance.now() - t0);
   };
   const stamp = (...a) => log(`[+${((performance.now() - t0) / 1000).toFixed(1)}s]`, ...a);
-  const vec = await (await fetch(vectorUrl)).json();
-  stamp("crossOriginIsolated =", globalThis.crossOriginIsolated, "cores =", navigator.hardwareConcurrency);
-  const cdm = await Cdm.open({ blinkUrl, guestUrl, onLog: (l) => stamp("guest:", l) });
+  const vec = vector || (await (await fetch(vectorUrl)).json());
+  const envInfo = detectEnvironment();
+  stamp("env =", JSON.stringify(envInfo));
+  const cdm = await Cdm.open({
+    mode,
+    blinkUrl,
+    blinkStUrl,
+    blinkFactory,
+    guestUrl,
+    guestBytes,
+    wasmModule,
+    noJit,
+    stepQuanta,
+    onLog: (l) => stamp("guest:", l),
+  });
   mark("open");
-  stamp("cdm open", cdm.version, cdm.base);
+  stamp("cdm open", cdm.backend, cdm.version, cdm.base);
   try {
     const aes = await cdm.aesSelfTest();
     const sess = await cdm.openSession();
@@ -29,7 +55,15 @@ export async function runVectorE2E({ blinkUrl, guestUrl, vectorUrl, licenseUrl, 
     mark("extract");
     stamp("extract", JSON.stringify(res));
     await sess.close();
-    return { aes, ...res, phasesMs: phases, totalMs: Math.round(performance.now() - t0) };
+    return {
+      backend: cdm.backend,
+      env: envInfo,
+      aes,
+      ...res,
+      wasmHeapBytes: cdm.wasmHeapBytes,
+      phasesMs: phases,
+      totalMs: Math.round(performance.now() - t0),
+    };
   } finally {
     await cdm.close();
   }

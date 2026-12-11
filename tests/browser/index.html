@@ -4,13 +4,29 @@
 <script type="module">
   import { runVectorE2E } from "/tests/browser/e2e.mjs";
 
-  window.runE2E = (opts = {}) =>
-    runVectorE2E({
-      blinkUrl: "/build/wasm/blink-web.js",
-      guestUrl: "/build/wasm/vine-x86_64-musl",
-      vectorUrl: "/tests/vectors/axinom-cmaf-h264-singlekey/vector.json",
-      licenseUrl: opts.licenseProxy ? "/license-proxy" : undefined,
-      log: (...a) => console.log(...a),
-    });
+  window.runE2E = (opts = {}) => {
+    const prefix = opts.plain ? "/plain" : "";
+    const cfg = {
+      mode: opts.mode || "auto",
+      blinkUrl: `${prefix}/build/wasm/blink-web.js`,
+      blinkStUrl: `${prefix}/build/wasm/blink-st.js`,
+      guestUrl: `${prefix}/build/wasm/${opts.gzip ? "vine-x86_64-musl.gz" : "vine-x86_64-musl"}`,
+      vectorUrl: `${prefix}/tests/vectors/axinom-cmaf-h264-singlekey/vector.json`,
+      licenseUrl: opts.licenseProxy ? `${prefix}/license-proxy` : undefined,
+    };
+    if (opts.useWorker) {
+      return new Promise((resolve, reject) => {
+        const w = new Worker(`${prefix}/tests/browser/worker.mjs`, { type: "module" });
+        w.onmessage = (ev) => {
+          if (ev.data?.type === "log") console.log("[worker]", ev.data.line);
+          else if (ev.data?.type === "result") { w.terminate(); resolve(ev.data.result); }
+          else if (ev.data?.type === "error") { w.terminate(); reject(new Error(ev.data.error)); }
+        };
+        w.onerror = (e) => { w.terminate(); reject(new Error(e.message || "worker error")); };
+        w.postMessage(cfg);
+      });
+    }
+    return runVectorE2E({ ...cfg, log: (...a) => console.log(...a) });
+  };
   window.vineReady = true;
 </script>

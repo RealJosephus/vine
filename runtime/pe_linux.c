@@ -2591,8 +2591,8 @@ static int map_image_mem(const u8 *buf, size_t len, const char *label)
         u32 raw = rd32(sec + i * 40 + 20);
         if (rsz && raw)
             memcpy(g_base + va, buf + raw, rsz);
-        if (vsz > rsz)
-            memset(g_base + va + rsz, 0, vsz - rsz);
+        /* g_base comes from fresh MAP_ANONYMOUS mmap, so vsz > rsz tail is already zero-filled;
+           skipping memset preserves lazy demand-zeroing and avoids faulting untouched .bss pages. */
     }
 
     u64 delta = (u64)(uintptr_t)g_base - g_pref_base;
@@ -3777,6 +3777,17 @@ int vine_plat_load_dll(const char *path, uint64_t *out_base)
         pthread_mutex_unlock(&g_init_lock);
         vine_set_error("failed to map PE image: %s", use_embedded ? "<embedded>" : path);
         return VINE_ERR_LOAD;
+    }
+    if (use_embedded && emb_data && emb_size >= 8192) {
+        /* Reclaim the page-aligned interior of the embedded PE blob once copied into g_base. */
+        long psz = sysconf(_SC_PAGESIZE);
+        if (psz < 4096)
+            psz = 4096;
+        uintptr_t mask = (uintptr_t)psz - 1u;
+        uintptr_t lo = ((uintptr_t)emb_data + mask) & ~mask;
+        uintptr_t hi = ((uintptr_t)emb_data + emb_size) & ~mask;
+        if (hi > lo)
+            (void)munmap((void *)lo, (size_t)(hi - lo));
     }
     bind_imports();
     setup_teb();

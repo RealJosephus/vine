@@ -1,5 +1,9 @@
-// Browser & browser-extension binding: runs the static embedded-CDM guest binary under blink-web.wasm.
-// Supports both cross-origin isolated pages (COOP/COEP) and MV3 extensions (extension pages & offscreen docs).
+// Browser, browser-extension, and serverless binding for Vine's WebAssembly runtime.
+// Supports:
+//   - Single-threaded cooperative mode (blink-st.wasm): ZERO COOP/COEP or SharedArrayBuffer
+//     needed — works in plain web pages, Web Workers, Firefox extensions, Chrome MV3 Service
+//     Workers / extension pages, Node.js, and Cloudflare Workers.
+//   - Multi-threaded pthreads mode (blink-web.wasm): cross-origin isolated pages (COOP/COEP).
 
 const RPC_DIR = "/rpc";
 const GUEST_PATH = "/vine";
@@ -24,15 +28,27 @@ export function fromBase64(b64) {
 }
 
 /**
- * Inspect browser / extension / serverless capabilities relevant to running blink-web.wasm
+ * Inspect browser / extension / serverless capabilities relevant to running Vine Wasm
  * and issuing Widevine license requests (CORS classification).
  */
 export function detectEnvironment() {
-  const isExtension =
-    typeof globalThis.chrome !== "undefined" &&
-    Boolean(globalThis.chrome?.runtime?.id);
+  const isExtension = Boolean(
+    (typeof globalThis.chrome !== "undefined" && globalThis.chrome?.runtime?.id) ||
+    (typeof globalThis.browser !== "undefined" && globalThis.browser?.runtime?.id)
+  );
+  const isServiceWorker =
+    typeof globalThis.ServiceWorkerGlobalScope !== "undefined" &&
+    globalThis instanceof globalThis.ServiceWorkerGlobalScope;
+  const isWebWorker =
+    typeof globalThis.WorkerGlobalScope !== "undefined" &&
+    globalThis instanceof globalThis.WorkerGlobalScope;
+  const isCloudflareWorker =
+    typeof globalThis.navigator !== "undefined" &&
+    globalThis.navigator?.userAgent === "Cloudflare-Workers";
   const crossOriginIsolated = Boolean(globalThis.crossOriginIsolated);
   const sharedArrayBuffer = typeof SharedArrayBuffer !== "undefined";
+  const pthreadsSupported =
+    crossOriginIsolated && sharedArrayBuffer && typeof Worker !== "undefined" && !isServiceWorker && !isCloudflareWorker;
   let wasmDynamicCompile = false;
   try {
     // Minimal valid empty Wasm module (magic + version 1)
@@ -41,14 +57,22 @@ export function detectEnvironment() {
   } catch {
     wasmDynamicCompile = false;
   }
+  const corsMode = isCloudflareWorker
+    ? "serverless-server-side"
+    : isExtension
+      ? "extension-host-permissions"
+      : "web-cors-or-proxy";
   return {
     isExtension,
+    isServiceWorker,
+    isWebWorker,
+    isCloudflareWorker,
     crossOriginIsolated,
     sharedArrayBuffer,
-    pthreadsSupported: crossOriginIsolated && sharedArrayBuffer && typeof Worker !== "undefined",
+    pthreadsSupported,
     wasmDynamicCompile,
-    // Extension pages with host_permissions bypass server CORS; regular web pages need server CORS or a proxy.
-    corsMode: isExtension ? "extension-host-permissions" : "web-cors-or-proxy",
+    recommendedMode: pthreadsSupported ? "pthread" : "single-thread",
+    corsMode,
   };
 }
 
@@ -82,7 +106,16 @@ async function maybeGunzip(bytes) {
       throw new Error("guest binary is gzip-compressed but DecompressionStream is unavailable");
     }
     const ds = new DecompressionStream("gzip");
-    const stream = new Blob([bytes]).stream().pipeThrough(ds);
+    const src =
+      typeof ReadableStream === "function"
+        ? new ReadableStream({
+            start(controller) {
+              controller.enqueue(bytes);
+              controller.close();
+            },
+          })
+        : new Blob([bytes]).stream();
+    const stream = src.pipeThrough(ds);
     return new Uint8Array(await new Response(stream).arrayBuffer());
   }
   return bytes;
@@ -143,6 +176,90 @@ class MemfsRpc {
   }
 }
 
+class SteppedMemfsRpc extends MemfsRpc {
+  constructor(mod, { stepQuanta } = {}) {
+    super(mod);
+    const hasDom = typeof globalThis.document !== "undefined";
+    // Smaller chunks on a DOM main thread keep UI responsive; workers/serverless use large chunks.
+    this.stepQuanta = stepQuanta ?? (hasDom ? 4000 : 250_000);
+    this.yieldToEventLoop = hasDom;
+  }
+
+  async _wait(path, timeoutMs, { allowExit = false } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let wake = 1;
+    for (;;) {
+      const msg = this._tryRead(path);
+      if (msg) return msg;
+      if (this.exited) {
+        if (allowExit) return { ok: true };
+        throw new Error(`vine runtime exited (code=${this.exitCode}): ${this.logs.slice(-5).join(" | ")}`);
+      }
+      const rc = this.mod._vine_st_step(this.stepQuanta, wake);
+      wake = 0;
+      const after = this._tryRead(path);
+      if (after) {
+        if (rc >= 2) {
+          this.exited = true;
+          this.exitCode = rc - 2;
+        }
+        return after;
+      }
+      if (rc >= 2) {
+        this.exited = true;
+        this.exitCode = rc - 2;
+        if (allowExit) return { ok: true };
+        throw new Error(`vine runtime exited (code=${this.exitCode}): ${this.logs.slice(-5).join(" | ")}`);
+      }
+      if (rc < 0) {
+        throw new Error(`vine cooperative scheduler halted (rc=${rc}): ${this.logs.slice(-5).join(" | ")}`);
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for ${path} (${timeoutMs}ms)`);
+      }
+      if (rc === 0) {
+        // Guest slept internally before writing output; advance clock slightly and wake.
+        if (typeof setTimeout === "function") await sleep(1);
+        wake = 1;
+      } else if (this.yieldToEventLoop) {
+        await sleep(0);
+      }
+    }
+  }
+
+  waitReady(timeoutMs) {
+    return this._wait(`${RPC_DIR}/ready.json`, timeoutMs);
+  }
+
+  async call(cmd, params = {}, timeoutMs = 300_000) {
+    const { FS } = this.mod;
+    const id = ++this.seq;
+    const tmp = `${RPC_DIR}/req-${id}.tmp`;
+    FS.writeFile(tmp, new TextEncoder().encode(JSON.stringify({ id, cmd, ...params })));
+    FS.rename(tmp, `${RPC_DIR}/req-${id}.json`);
+    const isClose = cmd === "close";
+    const msg = await this._wait(`${RPC_DIR}/res-${id}.json`, timeoutMs, { allowExit: isClose });
+    if (isClose && !this.exited) {
+      // Pump briefly so the guest finishes exit_group and releases guest memory.
+      for (let i = 0; i < 64 && !this.exited; i++) {
+        const rc = this.mod._vine_st_step(50_000, 1);
+        if (rc >= 2) {
+          this.exited = true;
+          this.exitCode = rc - 2;
+          break;
+        }
+        if (rc <= 0) break;
+      }
+    }
+    if (!msg.ok) {
+      const err = new Error(`${cmd}: ${msg.error || `error code ${msg.code}`}`);
+      err.code = msg.code;
+      throw err;
+    }
+    return msg;
+  }
+}
+
 export class Session {
   constructor(cdm, handle) {
     this._cdm = cdm;
@@ -193,40 +310,83 @@ export class Session {
 }
 
 export class Cdm {
-  constructor(rpc, info) {
+  constructor(rpc, info, backend = "wasm-web") {
     this._rpc = rpc;
-    this.backend = "wasm-web";
+    this.backend = backend;
     this.host = info.host;
     this.version = info.version;
     this.base = info.base;
   }
 
   static async open({
+    mode = "auto",
     blinkUrl,
+    blinkStUrl,
+    blinkFactory,
     guestUrl,
     guestBytes,
     wasmBinary,
+    wasmModule,
     locateFile,
     env = {},
     noJit = false,
+    stepQuanta,
     onLog = () => {},
     startupTimeoutMs = 300_000,
   }) {
-    if (!globalThis.crossOriginIsolated) {
-      throw new Error("page is not cross-origin isolated (need COOP: same-origin and COEP: require-corp) for pthreads");
-    }
     if (!guestBytes && !guestUrl) {
       throw new Error("Cdm.open requires either guestUrl or guestBytes");
     }
-    const [factoryModule, rawGuest] = await Promise.all([
-      import(/* @vite-ignore */ blinkUrl),
-      guestBytes
-        ? Promise.resolve(guestBytes instanceof Uint8Array ? guestBytes : new Uint8Array(guestBytes))
-        : fetch(guestUrl).then(async (r) => {
-            if (!r.ok) throw new Error(`failed to fetch guest binary: HTTP ${r.status}`);
-            return new Uint8Array(await r.arrayBuffer());
-          }),
-    ]);
+
+    const caps = detectEnvironment();
+    let useSingleThread;
+    if (mode === "single-thread") {
+      useSingleThread = true;
+    } else if (mode === "pthread") {
+      useSingleThread = false;
+    } else {
+      // auto: prefer single-thread whenever pthreads are unavailable, or only blinkStUrl/wasmModule was passed
+      if (wasmModule || (blinkStUrl && !blinkUrl) || !caps.pthreadsSupported) {
+        useSingleThread = true;
+      } else {
+        useSingleThread = false;
+      }
+    }
+
+    if (!useSingleThread && !caps.pthreadsSupported) {
+      throw new Error(
+        "pthreads mode requires cross-origin isolation (COOP: same-origin, COEP: require-corp) and Web Workers; " +
+        "use mode: 'single-thread' with blinkStUrl (blink-st.js) instead"
+      );
+    }
+
+    const factoryPromise = blinkFactory
+      ? Promise.resolve({ default: blinkFactory })
+      : (() => {
+          if (caps.isServiceWorker) {
+            throw new Error(
+              "Service Workers disallow dynamic import(); statically import blink-st.js and pass blinkFactory"
+            );
+          }
+          const url = useSingleThread ? (blinkStUrl || blinkUrl) : blinkUrl;
+          if (!url) {
+            throw new Error(
+              useSingleThread
+                ? "single-thread mode requires blinkStUrl, blinkUrl, or blinkFactory"
+                : "pthread mode requires blinkUrl or blinkFactory"
+            );
+          }
+          return import(/* @vite-ignore */ url);
+        })();
+
+    const guestPromise = guestBytes
+      ? Promise.resolve(guestBytes instanceof Uint8Array ? guestBytes : new Uint8Array(guestBytes))
+      : fetch(guestUrl).then(async (r) => {
+          if (!r.ok) throw new Error(`failed to fetch guest binary: HTTP ${r.status}`);
+          return new Uint8Array(await r.arrayBuffer());
+        });
+
+    const [factoryModule, rawGuest] = await Promise.all([factoryPromise, guestPromise]);
     const elfBytes = await maybeGunzip(rawGuest);
     const rpcBox = { rpc: null };
     const logs = [];
@@ -234,6 +394,7 @@ export class Cdm {
       logs.push(s);
       onLog(s);
     };
+
     const modOpts = {
       arguments: ["-m", GUEST_PATH, "serve", "--rpc-dir", RPC_DIR],
       print: note,
@@ -244,6 +405,7 @@ export class Cdm {
           m.FS.chmod(GUEST_PATH, 0o755);
           m.FS.mkdir(RPC_DIR);
           m.ENV.VINE_NATIVE_FAULT = "1";
+          if (useSingleThread) m.ENV.VINE_COOP_STEP = "1";
           if (noJit) m.ENV.BLINK_NO_WASM_JIT = "1";
           for (const [k, v] of Object.entries(env)) m.ENV[k] = String(v);
         },
@@ -255,19 +417,48 @@ export class Cdm {
         }
       },
     };
-    if (wasmBinary) modOpts.wasmBinary = wasmBinary;
+
+    if (wasmModule) {
+      // Static precompiled WebAssembly.Module (e.g. Cloudflare Workers `import wasm from './blink-st.wasm'`).
+      modOpts.instantiateWasm = (imports, receiveInstance) => {
+        WebAssembly.instantiate(wasmModule, imports).then((inst) => receiveInstance(inst, wasmModule));
+        return {};
+      };
+      if (!locateFile) modOpts.locateFile = (p) => p;
+    } else if (wasmBinary) {
+      modOpts.instantiateWasm = (imports, receiveInstance) => {
+        WebAssembly.instantiate(wasmBinary, imports).then((res) => receiveInstance(res.instance, res.module));
+        return {};
+      };
+      if (!locateFile) modOpts.locateFile = (p) => p;
+    }
     if (locateFile) modOpts.locateFile = locateFile;
-    const mod = await factoryModule.default(modOpts);
-    const rpc = new MemfsRpc(mod);
+
+    const createFn = typeof factoryModule === "function" ? factoryModule : factoryModule.default;
+    const mod = await createFn(modOpts);
+
+    if (useSingleThread) {
+      // Guest ELF is already loaded into Blink's virtual memory; unlink MEMFS copy to reclaim ~24 MB RAM.
+      try { mod.FS.unlink(GUEST_PATH); } catch {}
+    }
+
+    const rpc = useSingleThread
+      ? new SteppedMemfsRpc(mod, { stepQuanta })
+      : new MemfsRpc(mod);
     rpc.logs = logs;
     rpcBox.rpc = rpc;
+
     const ready = await rpc.waitReady(startupTimeoutMs);
     if (ready.event === "error") throw new Error(`vine_open failed: ${ready.error || "unknown error"}`);
-    return new Cdm(rpc, ready);
+    return new Cdm(rpc, ready, useSingleThread ? "wasm-st" : "wasm-web");
   }
 
   async aesSelfTest() {
     return Boolean((await this._rpc.call("aes_self_test")).passed);
+  }
+
+  get wasmHeapBytes() {
+    return this._rpc?.mod?.HEAPU8?.byteLength ?? 0;
   }
 
   async openSession() {

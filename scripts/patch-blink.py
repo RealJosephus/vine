@@ -293,9 +293,18 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
         )
         rc_file.write_text(t, encoding="utf-8")
 
-    # InvalidateSystem: flush current thread synchronously and wake other threads via m->attention
+    # InvalidateSystem: flush current thread synchronously and wake other threads via m->attention;
+    # only bump wjit_epoch and flush icache when executable code actually changed (icache == true).
     mm = root / "blink" / "memorymalloc.c"
     t = mm.read_text(encoding="utf-8")
+    old_pv = "if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) && !(pt & PAGE_RSRV)) {"
+    if old_pv in t:
+        t = t.replace(
+            old_pv,
+            "if (!(pt & PAGE_XD) && !(pt & PAGE_RSRV) &&\n"
+            "              ((pt2 & PAGE_XD) || (!(pt & PAGE_RW) && (pt2 & PAGE_RW)))) {",
+            1,
+        )
     old_inv = (
         "      if (tlb) {\n"
         "        atomic_store_explicit(&m->invalidated, true, memory_order_release);\n"
@@ -308,17 +317,17 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
     if old_inv in t:
         t = t.replace(
             "  if (tlb || icache) {\n    LOCK(&s->machines_lock);",
-            "  if (tlb || icache) {\n    atomic_fetch_add_explicit(&s->wjit_epoch, 1, memory_order_release);\n    LOCK(&s->machines_lock);",
+            "  if (tlb || icache) {\n    if (icache) atomic_fetch_add_explicit(&s->wjit_epoch, 1, memory_order_release);\n    LOCK(&s->machines_lock);",
             1,
         )
         t = t.replace(
             old_inv,
             "      if (m == g_machine) {\n"
             "        if (tlb) ResetTlb(m);\n"
-            "        ResetInstructionCache(m);\n"
+            "        if (icache) ResetInstructionCache(m);\n"
             "      } else {\n"
             "        if (tlb) atomic_store_explicit(&m->invalidated, true, memory_order_release);\n"
-            "        atomic_store_explicit(&m->opcache->invalidated, true, memory_order_release);\n"
+            "        if (icache) atomic_store_explicit(&m->opcache->invalidated, true, memory_order_release);\n"
             "        atomic_store_explicit(&m->attention, true, memory_order_release);\n"
             "      }",
             1,
@@ -536,6 +545,260 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
         shutil.copyfile(jit_src, root / "blink" / "wasm_jit.c")
 
 
+def patch_coop_threads(root: Path) -> None:
+    """Install cooperative single-threaded scheduler (active only when built with -DVINE_COOP_THREADS)."""
+    coop_src = Path(__file__).resolve().parent / "coop_threads.c"
+    if not coop_src.exists():
+        return
+    shutil.copyfile(coop_src, root / "blink" / "coop_threads.c")
+
+    # 1. machine.h: kMachineCoopYield, per-machine coop fields, declarations
+    mh = root / "blink" / "machine.h"
+    t = mh.read_text(encoding="utf-8")
+    if "kMachineCoopYield" not in t:
+        old_sig = "#define kMachineFatalSystemSignal    -11"
+        assert old_sig in t
+        t = t.replace(old_sig, old_sig + "\n#define kMachineCoopYield            -12", 1)
+        old_tid = "  int tid;"
+        assert old_tid in t
+        t = t.replace(
+            old_tid,
+            old_tid
+            + "\n#ifdef VINE_COOP_THREADS\n"
+            "  u8 coop_state;\n"
+            "  u32 coop_expect;\n"
+            "  i64 coop_futex_addr;\n"
+            "  i64 coop_deadline_ns;\n"
+            "#endif",
+            1,
+        )
+        old_decl = "bool WasmJitTryRun(struct Machine *);"
+        assert old_decl in t
+        t = t.replace(
+            old_decl,
+            old_decl
+            + "\n#ifdef VINE_COOP_THREADS\n"
+            "extern int g_coop_budget;\n"
+            "int CoopSpawn(struct Machine *, u64, u64, u64, u64, u64, u64);\n"
+            "int CoopFutexWait(struct Machine *, i64, i32, u32, i64);\n"
+            "int CoopFutexWake(struct Machine *, i64, u32);\n"
+            "int CoopSleepNs(struct Machine *, i64);\n"
+            "void CoopYield(struct Machine *);\n"
+            "_Noreturn void CoopThreadExit(struct Machine *, int);\n"
+            "void CoopKillOtherThreads(struct System *);\n"
+            "void CoopBlink(struct Machine *);\n"
+            "#endif",
+            1,
+        )
+        mh.write_text(t, encoding="utf-8")
+
+    # 2. machine.c: quantum check inside Actor()
+    mc = root / "blink" / "machine.c"
+    t = mc.read_text(encoding="utf-8")
+    if "g_coop_budget" not in t:
+        old_loop = "  for (g_machine = mm, m = mm;;) {"
+        assert old_loop in t
+        t = t.replace(
+            old_loop,
+            old_loop
+            + "\n#ifdef VINE_COOP_THREADS\n"
+            "    if (UNLIKELY(g_coop_budget <= 0)) {\n"
+            "      siglongjmp(m->onhalt, kMachineCoopYield);\n"
+            "    }\n"
+            "    g_coop_budget--;\n"
+            "#endif",
+            1,
+        )
+        mc.write_text(t, encoding="utf-8")
+
+    # 3. blink.c: call CoopBlink(m) in Exec()
+    bc = root / "blink" / "blink.c"
+    t = bc.read_text(encoding="utf-8")
+    if "CoopBlink(" not in t:
+        old_exec = "  Blink(m);\n}"
+        assert old_exec in t
+        t = t.replace(
+            old_exec,
+            "#ifdef VINE_COOP_THREADS\n"
+            "  CoopBlink(m);\n"
+            "  return 0;\n"
+            "#else\n"
+            "  Blink(m);\n"
+            "#endif\n}",
+            1,
+        )
+        bc.write_text(t, encoding="utf-8")
+
+    # 4. memorymalloc.c: enable RemoveOtherThreads & KillOtherThreads under VINE_COOP_THREADS
+    mm = root / "blink" / "memorymalloc.c"
+    t = mm.read_text(encoding="utf-8")
+    if "CoopKillOtherThreads" not in t and "VINE_COOP_THREADS" not in t:
+        old_kot = "void KillOtherThreads(struct System *s) {\n#ifdef HAVE_THREADS"
+        assert old_kot in t
+        t = t.replace(
+            old_kot,
+            "void KillOtherThreads(struct System *s) {\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  RemoveOtherThreads(s);\n"
+            "#elif defined(HAVE_THREADS)",
+            1,
+        )
+        old_rot = "void RemoveOtherThreads(struct System *s) {\n#ifdef HAVE_THREADS"
+        assert old_rot in t
+        t = t.replace(
+            old_rot,
+            "void RemoveOtherThreads(struct System *s) {\n#if defined(HAVE_THREADS) || defined(VINE_COOP_THREADS)",
+            1,
+        )
+        mm.write_text(t, encoding="utf-8")
+
+    # 5. syscall.c: hook clone, futex, exit, nanosleep, clock_nanosleep, sched_yield, tkill/tgkill
+    sc = root / "blink" / "syscall.c"
+    t = sc.read_text(encoding="utf-8")
+    if "CoopFutexWake(" not in t:
+        old_fw = "static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {\n  int rc;"
+        assert old_fw in t
+        t = t.replace(
+            old_fw,
+            "static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  return CoopFutexWake(m, uaddr, count);\n"
+            "#endif\n"
+            "  int rc;",
+            1,
+        )
+        old_ctid = "static void ClearChildTid(struct Machine *m) {\n#if defined(HAVE_FORK) || defined(HAVE_THREADS)"
+        assert old_ctid in t
+        t = t.replace(
+            old_ctid,
+            "static void ClearChildTid(struct Machine *m) {\n#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(VINE_COOP_THREADS)",
+            1,
+        )
+        old_exit = "_Noreturn void SysExit(struct Machine *m, int rc) {\n#ifdef HAVE_THREADS"
+        assert old_exit in t
+        t = t.replace(
+            old_exit,
+            "_Noreturn void SysExit(struct Machine *m, int rc) {\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  CoopThreadExit(m, rc);\n"
+            "#elif defined(HAVE_THREADS)",
+            1,
+        )
+        old_clone = "#ifdef HAVE_THREADS\n  return SysSpawn(m, flags, stack, ptid, ctid, tls, func);"
+        assert old_clone in t
+        t = t.replace(
+            old_clone,
+            "#ifdef VINE_COOP_THREADS\n"
+            "  return CoopSpawn(m, flags, stack, ptid, ctid, tls, func);\n"
+            "#elif defined(HAVE_THREADS)\n"
+            "  return SysSpawn(m, flags, stack, ptid, ctid, tls, func);",
+            1,
+        )
+        old_fwait = "static int SysFutexWait(struct Machine *m,  //\n                        i64 uaddr,          //\n                        i32 op,             //\n                        u32 expect,         //\n                        i64 timeout_addr) {"
+        assert old_fwait in t
+        t = t.replace(
+            old_fwait,
+            old_fwait
+            + "\n#ifdef VINE_COOP_THREADS\n"
+            "  return CoopFutexWait(m, uaddr, op, expect, timeout_addr);\n"
+            "#endif",
+            1,
+        )
+        old_ns = "  if (!(0 <= ts.tv_nsec && ts.tv_nsec < 1000000000))\n    return einval();\n  deadline = AddTime(now, ts);"
+        assert old_ns in t
+        t = t.replace(
+            old_ns,
+            "  if (!(0 <= ts.tv_nsec && ts.tv_nsec < 1000000000))\n"
+            "    return einval();\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  return CoopSleepNs(m, (i64)ts.tv_sec * 1000000000LL + (i64)ts.tv_nsec);\n"
+            "#endif\n"
+            "  deadline = AddTime(now, ts);",
+            1,
+        )
+        old_cns = "  req.tv_sec = Read64(gtimespec.sec);\n  req.tv_nsec = Read64(gtimespec.nsec);\nTryAgain:"
+        assert old_cns in t
+        t = t.replace(
+            old_cns,
+            "  req.tv_sec = Read64(gtimespec.sec);\n"
+            "  req.tv_nsec = Read64(gtimespec.nsec);\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L)\n"
+            "    return einval();\n"
+            "  if (!(flags & TIMER_ABSTIME_LINUX)) {\n"
+            "    return CoopSleepNs(m, (i64)req.tv_sec * 1000000000LL + (i64)req.tv_nsec);\n"
+            "  } else {\n"
+            "    struct timespec cnow;\n"
+            "    if (!clock_gettime(sysclock, &cnow) && CompareTime(cnow, req) < 0) {\n"
+            "      struct timespec diff = SubtractTime(req, cnow);\n"
+            "      return CoopSleepNs(m, (i64)diff.tv_sec * 1000000000LL + (i64)diff.tv_nsec);\n"
+            "    }\n"
+            "    return 0;\n"
+            "  }\n"
+            "#endif\n"
+            "TryAgain:",
+            1,
+        )
+        old_sy = "static int SysSchedYield(struct Machine *m) {\n#ifdef HAVE_SCHED_YIELD"
+        assert old_sy in t
+        t = t.replace(
+            old_sy,
+            "static int SysSchedYield(struct Machine *m) {\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  CoopYield(m);\n"
+            "  return 0;\n"
+            "#elif defined(HAVE_SCHED_YIELD)",
+            1,
+        )
+        old_tk = "static int SysTkill(struct Machine *m, int tid, int sig) {\n#if defined(HAVE_FORK) || defined(HAVE_THREADS)"
+        assert old_tk in t
+        t = t.replace(
+            old_tk,
+            "static int SysTkill(struct Machine *m, int tid, int sig) {\n#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(VINE_COOP_THREADS)",
+            1,
+        )
+        old_tkl = "  err = 0;\n  found = 0;\n#ifndef DISABLE_THREADS"
+        assert old_tkl in t
+        t = t.replace(
+            old_tkl,
+            "  err = 0;\n  found = 0;\n#if !defined(DISABLE_THREADS) || defined(VINE_COOP_THREADS)",
+            1,
+        )
+        old_tkp = "          err = m2->hasthread ? pthread_kill(m2->thread, SIGSYS) : 0;\n        } else {\n          err = m2->hasthread ? pthread_kill(m2->thread, 0) : 0;"
+        assert old_tkp in t
+        t = t.replace(
+            old_tkp,
+            "#ifdef VINE_COOP_THREADS\n"
+            "          err = 0;\n"
+            "        } else {\n"
+            "          err = 0;\n"
+            "#else\n"
+            "          err = m2->hasthread ? pthread_kill(m2->thread, SIGSYS) : 0;\n"
+            "        } else {\n"
+            "          err = m2->hasthread ? pthread_kill(m2->thread, 0) : 0;\n"
+            "#endif",
+            1,
+        )
+        old_tgk = "  if (pid != m->system->pid)\n    return eperm();\n#ifdef HAVE_THREADS"
+        assert old_tgk in t
+        t = t.replace(
+            old_tgk,
+            "  if (pid != m->system->pid)\n    return eperm();\n#if defined(HAVE_THREADS) || defined(VINE_COOP_THREADS)",
+            1,
+        )
+        old_disp = "#ifdef HAVE_THREADS\n    SYSCALL(6, 0x0CA, \"futex\", SysFutex, STRACE_FUTEX);\n#endif\n#if defined(HAVE_FORK) || defined(HAVE_THREADS)"
+        assert old_disp in t
+        t = t.replace(
+            old_disp,
+            "#if defined(HAVE_THREADS) || defined(VINE_COOP_THREADS)\n"
+            "    SYSCALL(6, 0x0CA, \"futex\", SysFutex, STRACE_FUTEX);\n"
+            "#endif\n"
+            "#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(VINE_COOP_THREADS)",
+            1,
+        )
+        sc.write_text(t, encoding="utf-8")
+
+
 def patch_wasm(root: Path) -> None:
     # Without a JIT, Blink decodes through a tiny 512-entry direct-mapped decode cache; large guest
     # loops (the CDM) thrash it and re-decode constantly. Grow it (power of two) to keep hot code decoded.
@@ -549,6 +812,8 @@ def patch_wasm(root: Path) -> None:
 
     if os.environ.get("VINE_BLINK_FAST", "1") != "0":
         patch_wasm_fast(root, entries)
+
+    patch_coop_threads(root)
 
     if os.environ.get("VINE_BLINK_RIPPROF"):
         patch_ripprof(root)
@@ -615,6 +880,61 @@ def patch_wasm(root: Path) -> None:
 
     mm = root / "blink" / "memorymalloc.c"
     t = mm.read_text(encoding="utf-8")
+    if "em_privfile" not in t:
+        old_mut = "  bool mutated;\n"
+        assert old_mut in t
+        t = t.replace(old_mut, "  bool mutated;\n#ifdef __EMSCRIPTEN__\n  bool em_privfile = false;\n#endif\n", 1)
+        old_mug_branch = (
+            "  } else if (fd != -1 || shared) {\n"
+            "    vss_delta += pages;\n"
+            "    s->memstat.reserved += pages;\n"
+            "    flags |= PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_RSRV;\n"
+        )
+        assert old_mug_branch in t
+        t = t.replace(
+            old_mug_branch,
+            "#ifdef __EMSCRIPTEN__\n"
+            "  } else if (fd != -1 && !shared) {\n"
+            "    /* Emscripten pagesize is 64 KB, so PAGE_MUG would allocate >=64 KB per 4 KB\n"
+            "       guest page (~16x RAM bloat + ~9x redundant pread). Pack private file pages\n"
+            "       into Blink's 4 KB anonymous slab allocator instead. */\n"
+            "    em_privfile = true;\n"
+            "    vss_delta += pages;\n"
+            "    s->memstat.committed += pages;\n"
+            "    flags |= PAGE_HOST;\n"
+            "#endif\n"
+            + old_mug_branch,
+            1,
+        )
+        old_loop_map = "        u64 real;\n        if (flags & PAGE_MAP) {"
+        assert old_loop_map in t
+        t = t.replace(
+            old_loop_map,
+            "        u64 real;\n"
+            "#ifdef __EMSCRIPTEN__\n"
+            "        if (em_privfile) {\n"
+            "          u64 ap = AllocateAnonymousPage(s);\n"
+            "          if (ap == (u64)-1) {\n"
+            '            WriteErrorString("mmap() crisis: out of memory\\n");\n'
+            "            PanicDueToMmap();\n"
+            "          }\n"
+            "          u8 *pg = FindHostPage(ap);\n"
+            "          size_t want_n = (size_t)MIN(4096, end - virt);\n"
+            "          size_t got = 0;\n"
+            "          while (got < want_n) {\n"
+            "            ssize_t r = pread(fd, pg + got, want_n - got, offset + (off_t)got);\n"
+            "            if (r <= 0) break;\n"
+            "            got += (size_t)r;\n"
+            "          }\n"
+            "          if (got < 4096) memset(pg + got, 0, 4096 - got);\n"
+            "          real = ap & PAGE_TA;\n"
+            "          offset += 4096;\n"
+            "          entry = real | flags | PAGE_V;\n"
+            "        } else\n"
+            "#endif\n"
+            "        if (flags & PAGE_MAP) {",
+            1,
+        )
     ab = 'void *AllocateBig(size_t n, int prot, int flags, int fd, off_t off) {\n  void *p = Mmap(0, n, prot, flags, fd, off, "big");'
     if ab in t and "pread(fd," not in t:
         t = t.replace(

@@ -1,0 +1,16 @@
+{
+  "manifest_version": 2,
+  "name": "vine firefox e2e test extension",
+  "version": "1.0.0",
+  "description": "Runs the single-threaded cooperative vine WebAssembly CDM inside a Firefox extension (no COOP/COEP).",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "vine-e2e@test"
+    }
+  },
+  "background": {
+    "scripts": ["bg.js"]
+  },
+  "permissions": ["https://drm-widevine-licensing.axtest.net/*", "http://127.0.0.1/*"],
+  "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+}
