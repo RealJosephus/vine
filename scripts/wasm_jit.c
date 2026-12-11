@@ -42,30 +42,31 @@ _Static_assert(ARRAYLEN(((struct Machine *)0)->tlb) == 256, "MachineTlb array mu
 /* Configuration & Limits                                                     */
 /* -------------------------------------------------------------------------- */
 
-#define WJIT_MAX_BLOCKS       384
-#define WJIT_MAX_INSNS        2560
+#define WJIT_MAX_BLOCKS       192
+#define WJIT_MAX_INSNS        1536
 #define WJIT_MAX_BLK_INSNS    256
 #define WJIT_WINDOW_BACK      8192ULL
 #define WJIT_WINDOW_FWD       24576ULL
-#define WJIT_HOT_BUCKETS      8192
-#define WJIT_HOT_THRESHOLD    64
-#define WJIT_CACHE_SLOTS      32768
-#define WJIT_MAX_MODULES      2048
-#define WJIT_BUDGET           65536
+#define WJIT_HOT_BUCKETS      16384
+#define WJIT_HOT_THRESHOLD    32
+#define WJIT_CACHE_SLOTS      131072
+#define WJIT_MAX_MODULES      8192
+#define WJIT_BUDGET           32768
+#define WJIT_MAX_RET_BLKS     24
 
-/* Wasm local indices inside run(i32 m, i32 entry_blk) */
+/* Wasm local indices inside run(i32 m, i32 entry_blk, i32 budget) */
 enum {
   L_M      = 0,  /* param i32: struct Machine *m */
   L_BLK    = 1,  /* param i32: current block index */
-  L_REG0   = 2,  /* i64 locals 2..17: RAX..R15 */
-  L_TMP0   = 18, /* i64 scratch */
-  L_TMP1   = 19, /* i64 scratch */
-  L_TMP2   = 20, /* i64 scratch */
-  L_TMP3   = 21, /* i64 scratch */
-  L_TMP4   = 22, /* i64 scratch */
-  L_VA     = 23, /* i64 guest virtual address */
-  L_FLAGS  = 24, /* i32 guest m->flags */
-  L_BUDGET = 25, /* i32 backward-edge countdown */
+  L_BUDGET = 2,  /* param i32: backward-edge / return countdown */
+  L_REG0   = 3,  /* i64 locals 3..18: RAX..R15 */
+  L_TMP0   = 19, /* i64 scratch */
+  L_TMP1   = 20, /* i64 scratch */
+  L_TMP2   = 21, /* i64 scratch */
+  L_TMP3   = 22, /* i64 scratch */
+  L_TMP4   = 23, /* i64 scratch */
+  L_VA     = 24, /* i64 guest virtual address */
+  L_FLAGS  = 25, /* i32 guest m->flags */
   L_HP     = 26, /* i32 host linear-memory pointer */
   L_T32    = 27, /* i32 scratch */
   L_T32B   = 28, /* i32 scratch */
@@ -89,7 +90,7 @@ enum {
 /* Host Helper & JS Compilation Bridge                                        */
 /* -------------------------------------------------------------------------- */
 
-typedef void (*wjit_fn_t)(struct Machine *, u32);
+typedef int (*wjit_fn_t)(struct Machine *, u32, u32);
 
 /* Called from JITted Wasm only on TLB miss or page-crossing.
  * Never throws; returns 0 if page-crossing or unmapped/permission-denied so
@@ -103,14 +104,30 @@ u32 WasmJitTlbFill(struct Machine *m, u32 va_lo, u32 va_hi, u32 size, u32 writab
   return (u32)(uintptr_t)p;
 }
 
-/* Returns 1 if wasmMemory is shared (SharedArrayBuffer), 0 if unshared,
- * -1 if dynamic WebAssembly.Module compilation is disallowed (e.g. Cloudflare Workers / CSP). */
-EM_JS(int, wjit_mem_shared_js, (void), {
+/* Returns -1 if dynamic WebAssembly.Module compilation is disallowed (e.g. Cloudflare Workers / CSP).
+ * Otherwise returns capability bitmask:
+ *   bit 0 (1): wasmMemory is shared (SharedArrayBuffer)
+ *   bit 1 (2): return_call_indirect + importing wasmTable supported for cross-module tail chaining */
+EM_JS(int, wjit_probe_js, (void), {
   try {
     if (globalThis.__wjitDisabled) return -1;
     new WebAssembly.Module(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
     var buf = wasmMemory.buffer;
-    return (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) ? 1 : 0;
+    var flags = (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) ? 1 : 0;
+    if (typeof wasmTable !== 'undefined' && typeof wasmTable.grow === 'function') {
+      try {
+        var pm = new WebAssembly.Module(new Uint8Array([
+          0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+          0x01,0x04,0x01,0x60,0x00,0x00,
+          0x02,0x09,0x01,0x01,0x65,0x01,0x74,0x01,0x70,0x00,0x00,
+          0x03,0x02,0x01,0x00,
+          0x0a,0x09,0x01,0x07,0x00,0x41,0x00,0x13,0x00,0x00,0x0b
+        ]));
+        new WebAssembly.Instance(pm, { e: { t: wasmTable } });
+        flags |= 2;
+      } catch (e2) {}
+    }
+    return flags;
   } catch (e) {
     globalThis.__wjitDisabled = true;
     return -1;
@@ -119,7 +136,7 @@ EM_JS(int, wjit_mem_shared_js, (void), {
 
 /* Compiles a Wasm module and returns:
  *   > 0  : wasmTable slot index (callable directly as wjit_fn_t via call_indirect)
- *  <= -2 : JS table handle (call via wjit_call_js(-(handle + 2), m, blk))
+ *  <= -2 : JS table handle (call via wjit_call_js(-(handle + 2), m, blk, budget))
  *   -1   : compilation failed / disallowed by embedder */
 EM_JS(int, wjit_compile_js, (const u8 *bytes, int len), {
   try {
@@ -130,9 +147,9 @@ EM_JS(int, wjit_compile_js, (const u8 *bytes, int len), {
     var helper = (typeof wasmExports !== 'undefined' && wasmExports.WasmJitTlbFill)
         ? wasmExports.WasmJitTlbFill
         : _WasmJitTlbFill;
-    var inst = new WebAssembly.Instance(mod, {
-      env: { memory: wasmMemory, f: helper }
-    });
+    var env = { memory: wasmMemory, f: helper };
+    if (typeof wasmTable !== 'undefined') env.t = wasmTable;
+    var inst = new WebAssembly.Instance(mod, { env: env });
     var fn = inst.exports.r;
     if (typeof wasmTable !== 'undefined' && wasmTable.grow) {
       try {
@@ -157,8 +174,8 @@ EM_JS(int, wjit_compile_js, (const u8 *bytes, int len), {
   }
 });
 
-EM_JS(void, wjit_call_js, (int id, struct Machine *m, u32 blk), {
-  globalThis.__wjitFns[id](m, blk);
+EM_JS(int, wjit_call_js, (int id, struct Machine *m, u32 blk, u32 budget), {
+  return globalThis.__wjitFns[id](m, blk, budget) | 0;
 });
 
 /* -------------------------------------------------------------------------- */
@@ -171,6 +188,11 @@ struct WjitSlot {
   u32 blk;
 };
 
+_Static_assert(sizeof(struct WjitSlot) == 16, "WjitSlot must be 16 bytes for shift-4 indexing");
+_Static_assert(offsetof(struct WjitSlot, pc) == 0, "WjitSlot.pc offset");
+_Static_assert(offsetof(struct WjitSlot, handle) == 8, "WjitSlot.handle offset");
+_Static_assert(offsetof(struct WjitSlot, blk) == 12, "WjitSlot.blk offset");
+
 struct WjitState {
   u32 epoch;
   u32 modules;
@@ -179,6 +201,7 @@ struct WjitState {
   u64 hits;
   u32 mem_shared;
   u32 mem_max_pages;
+  bool can_chain;
   bool disabled;
   bool stats;
   bool inited;
@@ -188,6 +211,11 @@ struct WjitState {
 
 struct WjitStats {
   _Atomic(u64) unhand[1024];
+  _Atomic(u64) dyn_bl_mop[1024];
+  _Atomic(u64) dyn_zp_mop[1024];
+  _Atomic(u64) dyn_step_one;
+  _Atomic(u64) dyn_step_bl;
+  _Atomic(u64) dyn_step_zp;
   _Atomic(u64) unhand_lock;
   _Atomic(u64) unhand_rep;
   _Atomic(u64) unhand_sego;
@@ -197,16 +225,25 @@ struct WjitStats {
   _Atomic(u64) total_hits;
   _Atomic(u64) total_mods;
   _Atomic(u64) total_wasm_bytes;
+  _Atomic(u32) chain_enabled;
 };
 
 static struct WjitStats g_wjit_stats;
 static _Atomic(int) g_wjit_atexit_set;
+static _Atomic(int) g_wjit_stats_enabled;
+static _Atomic(int) g_wjit_stats_dumped;
 
-static void wjit_dump_stats(void) {
+void WasmJitDumpStats(void) {
+  if (!atomic_load_explicit(&g_wjit_stats_enabled, memory_order_relaxed)) return;
+  if (atomic_exchange(&g_wjit_stats_dumped, 1) != 0) return;
   fprintf(stderr,
-          "[wjit] SUMMARY mods=%llu hits=%llu wasm=%lluB lock=%llu rep=%llu sego=%llu vex=%llu trim_sh=%llu trim_im=%llu\n",
+          "[wjit] SUMMARY mods=%llu hits=%llu step1=%llu(bl=%llu,zp=%llu) chain=%u wasm=%lluB lock=%llu rep=%llu sego=%llu vex=%llu trim_sh=%llu trim_im=%llu\n",
           (unsigned long long)atomic_load_explicit(&g_wjit_stats.total_mods, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&g_wjit_stats.total_hits, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_wjit_stats.dyn_step_one, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_wjit_stats.dyn_step_bl, memory_order_relaxed),
+          (unsigned long long)atomic_load_explicit(&g_wjit_stats.dyn_step_zp, memory_order_relaxed),
+          (unsigned)atomic_load_explicit(&g_wjit_stats.chain_enabled, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&g_wjit_stats.total_wasm_bytes, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&g_wjit_stats.unhand_lock, memory_order_relaxed),
           (unsigned long long)atomic_load_explicit(&g_wjit_stats.unhand_rep, memory_order_relaxed),
@@ -216,7 +253,7 @@ static void wjit_dump_stats(void) {
           (unsigned long long)atomic_load_explicit(&g_wjit_stats.trim_imul, memory_order_relaxed));
   u64 tmp[1024];
   for (int i = 0; i < 1024; i++) tmp[i] = atomic_load_explicit(&g_wjit_stats.unhand[i], memory_order_relaxed);
-  for (int k = 0; k < 15; k++) {
+  for (int k = 0; k < 10; k++) {
     u64 best = 0;
     int bi = -1;
     for (int i = 0; i < 1024; i++) {
@@ -224,6 +261,28 @@ static void wjit_dump_stats(void) {
     }
     if (bi < 0) break;
     fprintf(stderr, "[wjit] unhand mop=%#03x count=%llu\n", bi, (unsigned long long)best);
+    tmp[bi] = 0;
+  }
+  for (int i = 0; i < 1024; i++) tmp[i] = atomic_load_explicit(&g_wjit_stats.dyn_bl_mop[i], memory_order_relaxed);
+  for (int k = 0; k < 10; k++) {
+    u64 best = 0;
+    int bi = -1;
+    for (int i = 0; i < 1024; i++) {
+      if (tmp[i] > best) { best = tmp[i]; bi = i; }
+    }
+    if (bi < 0) break;
+    fprintf(stderr, "[wjit] dyn_bl mop=%#03x count=%llu\n", bi, (unsigned long long)best);
+    tmp[bi] = 0;
+  }
+  for (int i = 0; i < 1024; i++) tmp[i] = atomic_load_explicit(&g_wjit_stats.dyn_zp_mop[i], memory_order_relaxed);
+  for (int k = 0; k < 10; k++) {
+    u64 best = 0;
+    int bi = -1;
+    for (int i = 0; i < 1024; i++) {
+      if (tmp[i] > best) { best = tmp[i]; bi = i; }
+    }
+    if (bi < 0) break;
+    fprintf(stderr, "[wjit] dyn_zp mop=%#03x count=%llu\n", bi, (unsigned long long)best);
     tmp[bi] = 0;
   }
   fflush(stderr);
@@ -243,8 +302,8 @@ static struct WjitState *wjit_get_state(struct Machine *m) {
       atomic_store_explicit(&g_wjit_globally_disabled, 1, memory_order_relaxed);
       return 0;
     }
-    int shared = wjit_mem_shared_js();
-    if (shared < 0) {
+    int caps = wjit_probe_js();
+    if (caps < 0) {
       atomic_store_explicit(&g_wjit_globally_disabled, 1, memory_order_relaxed);
       return 0;
     }
@@ -252,10 +311,16 @@ static struct WjitState *wjit_get_state(struct Machine *m) {
     if (!st) return 0;
     const char *se = getenv("BLINK_WASM_JIT_STATS");
     st->stats = (se && se[0] && se[0] != '0');
-    if (st->stats && atomic_exchange(&g_wjit_atexit_set, 1) == 0) {
-      atexit(wjit_dump_stats);
+    if (st->stats) {
+      atomic_store_explicit(&g_wjit_stats_enabled, 1, memory_order_relaxed);
+      if (atomic_exchange(&g_wjit_atexit_set, 1) == 0) {
+        atexit(WasmJitDumpStats);
+      }
     }
-    st->mem_shared = (u32)shared;
+    st->mem_shared = (u32)(caps & 1);
+    const char *nc = getenv("BLINK_WASM_JIT_NO_CHAIN");
+    st->can_chain = ((caps & 2) != 0) && !(nc && nc[0] && nc[0] != '0');
+    if (st->can_chain) atomic_store_explicit(&g_wjit_stats.chain_enabled, 1, memory_order_relaxed);
     st->mem_max_pages = 65536u; /* matches any wasm32 memory (actual.max <= 65536) */
     st->epoch = atomic_load_explicit(&m->system->wjit_epoch, memory_order_acquire);
     st->inited = true;
@@ -451,9 +516,15 @@ enum {
   WK_CALL,      /* call rel32 */
   WK_CALL_IND,  /* call r/m64 */
   WK_RET,       /* ret [imm16] */
-  WK_XMM_MOV,   /* movaps/movups/movdqa 128-bit load/store/reg */
-  WK_XMM_MOVG,  /* movd/movq xmm, r/m32|64 */
+  WK_XMM_MOV,   /* movaps/movups/movdqa/movdqu 128-bit load/store/reg */
+  WK_XMM_MOVG,  /* movd/movq xmm <-> r/m32|64 */
+  WK_XMM_MOVQ,  /* movq xmm <-> xmm/m64 (F3 0F 7E / 66 0F D6) */
   WK_XMM_XOR,   /* pxor/xorps/xorpd xmm, xmm/m128 */
+  WK_XMM_BIN,   /* pand/pandn/por/andps/andnps/orps/punpcklqdq/punpckhqdq */
+  WK_XMM_SHUF,  /* pshufd xmm, xmm/m128, imm8 */
+  WK_POPCNT,    /* popcnt r, r/m */
+  WK_XADD,      /* xadd r/m, r */
+  WK_CMPXCHG,   /* cmpxchg r/m, r */
 };
 
 enum {
@@ -499,6 +570,10 @@ struct WRegion {
   u16 reg_write;
   bool uses_flags;
   bool writes_flags;
+  u16 ret_blks[WJIT_MAX_RET_BLKS];
+  u32 n_ret_blks;
+  u64 ret_pc_min;
+  u64 ret_pc_max;
 };
 
 static u32 cc_flag_deps(u8 cc) {
@@ -532,16 +607,86 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
 
   /* Bail out on prefixes that need interpreter semantics.
    * In 64-bit long mode, ES/CS/SS/DS (sego 1..4) are base-0 no-ops; FS(5) and GS(6) add base. */
-  if (Lock(rde) || Rep(rde) || Asz(rde) || IsVex(rde)) {
-    if (UNLIKELY(stats)) {
-      if (Lock(rde)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_lock, 1, memory_order_relaxed);
-      else if (Rep(rde)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_rep, 1, memory_order_relaxed);
-      else if (IsVex(rde)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_vex, 1, memory_order_relaxed);
+  if (Asz(rde) || IsVex(rde)) {
+    if (UNLIKELY(stats) && IsVex(rde)) {
+      atomic_fetch_add_explicit(&g_wjit_stats.unhand_vex, 1, memory_order_relaxed);
     }
     return false;
   }
 
   const u32 ALL_FL = CF | ZF | SF | OF | AF | PF;
+  u32 rep = (u32)Rep(rde);
+  bool has_lock = !!Lock(rde);
+
+  if (has_lock) {
+#ifdef VINE_COOP_THREADS
+    /* Single-threaded Wasm: LOCK on memory RMW ops is inherently atomic. */
+    if (IsModrmRegister(rde) || rep != 0) {
+      if (UNLIKELY(stats)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_lock, 1, memory_order_relaxed);
+      return false;
+    }
+#else
+    if (UNLIKELY(stats)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_lock, 1, memory_order_relaxed);
+    return false;
+#endif
+  }
+
+  /* Mandatory F3 (rep==3) / F2 (rep==2) opcodes before rejecting string REP prefixes */
+  if (rep != 0) {
+    if (rep == 3) {
+      if (mop == 0x16F) { /* movdqu xmm, xmm/m128 */
+        out->kind = WK_XMM_MOV; out->form = 1; out->subop = 0; return true;
+      }
+      if (mop == 0x17F) { /* movdqu xmm/m128, xmm */
+        out->kind = WK_XMM_MOV; out->form = 0; out->subop = 0; return true;
+      }
+      if (mop == 0x17E) { /* movq xmm, xmm/m64 */
+        out->kind = WK_XMM_MOVQ; out->form = 1; return true;
+      }
+      if (mop == 0x1B8) { /* popcnt r, r/m */
+        u8 ww = word_width(rde);
+        if (ww == 4 || ww == 8) {
+          out->kind = WK_POPCNT; out->width = ww;
+          out->writes_fl = out->clob_fl = ALL_FL;
+          return true;
+        }
+      }
+      if (mop == 0x1BC || mop == 0x1BD) { /* tzcnt / lzcnt */
+        u8 ww = word_width(rde);
+        if (ww == 4 || ww == 8) {
+          out->kind = WK_BITSCAN; out->subop = (mop == 0x1BD) ? 3 : 2;
+          out->width = ww;
+          out->writes_fl = CF | ZF; out->clob_fl = ALL_FL;
+          return true;
+        }
+      }
+#ifndef VINE_COOP_THREADS
+      if (mop == 0x090) { /* PAUSE -> NOP on pthreads (under coop, let OpPause yield!) */
+        out->kind = WK_NOP; return true;
+      }
+#endif
+    }
+    if (UNLIKELY(stats)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_rep, 1, memory_order_relaxed);
+    return false;
+  }
+
+  /* If LOCK is set (VINE_COOP_THREADS only), restrict to legal LOCK RMW opcodes */
+  if (has_lock) {
+    bool ok_lock = (mop == 0x000 || mop == 0x001 || mop == 0x008 || mop == 0x009 ||
+                    mop == 0x010 || mop == 0x011 || mop == 0x018 || mop == 0x019 ||
+                    mop == 0x020 || mop == 0x021 || mop == 0x028 || mop == 0x029 ||
+                    mop == 0x030 || mop == 0x031 ||
+                    mop == 0x080 || mop == 0x081 || mop == 0x083 ||
+                    mop == 0x086 || mop == 0x087 ||
+                    mop == 0x0F6 || mop == 0x0F7 ||
+                    mop == 0x0FE || mop == 0x0FF ||
+                    mop == 0x1AB || mop == 0x1B3 || mop == 0x1BB || mop == 0x1BA ||
+                    mop == 0x1B0 || mop == 0x1B1 || mop == 0x1C0 || mop == 0x1C1);
+    if (!ok_lock) {
+      if (UNLIKELY(stats)) atomic_fetch_add_explicit(&g_wjit_stats.unhand_lock, 1, memory_order_relaxed);
+      return false;
+    }
+  }
 
   switch (mop) {
     /* ALU r/m, r and r, r/m and ax, imm */
@@ -599,6 +744,7 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
     /* ALU / CMP imm */
     case 0x080: case 0x081: case 0x083: {
       u8 sub = (u8)ModrmReg(rde);
+      if (has_lock && sub == WOP_CMP) break;
       out->width = (mop == 0x080) ? 1 : word_width(rde);
       out->form = 2;
       out->subop = sub;
@@ -651,6 +797,7 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
     /* F6 / F7: TEST, NOT, NEG, MUL, 1-op IMUL */
     case 0x0F6: case 0x0F7: {
       u8 sub = (u8)ModrmReg(rde);
+      if (has_lock && sub != 2 && sub != 3) break;
       out->width = (mop == 0x0F6) ? 1 : word_width(rde);
       if (sub == 0 || sub == 1) {
         out->kind = WK_TEST; out->form = 2; out->writes_fl = out->clob_fl = ALL_FL; return true;
@@ -668,6 +815,7 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
     /* FE / FF: INC, DEC, CALL r/m64, JMP r/m64, PUSH r/m64 */
     case 0x0FE: case 0x0FF: {
       u8 sub = (u8)ModrmReg(rde);
+      if (has_lock && sub > 1) break;
       if (sub <= 1) {
         out->kind = WK_INCDEC; out->subop = sub;
         out->width = (mop == 0x0FE) ? 1 : word_width(rde);
@@ -695,16 +843,30 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
       return true;
     }
 
-    /* XCHG reg-reg (086/087) and XCHG rAX, reg (090..097) */
+    /* XCHG reg-reg (and mem-reg under single-threaded VINE_COOP_THREADS) and XCHG rAX, reg */
     case 0x086:
+#ifndef VINE_COOP_THREADS
       if (!IsModrmRegister(rde)) break;
+#endif
       out->kind = WK_XCHG; out->width = 1; out->form = 0; return true;
     case 0x087:
+#ifndef VINE_COOP_THREADS
       if (!IsModrmRegister(rde)) break;
+#endif
       out->kind = WK_XCHG; out->width = word_width(rde); out->form = 0; return true;
     case 0x091: case 0x092: case 0x093: case 0x094:
     case 0x095: case 0x096: case 0x097:
       out->kind = WK_XCHG; out->width = word_width(rde); out->form = 1; return true;
+
+    /* XADD / CMPXCHG */
+    case 0x1C0:
+      out->kind = WK_XADD; out->width = 1; out->writes_fl = out->clob_fl = ALL_FL; return true;
+    case 0x1C1:
+      out->kind = WK_XADD; out->width = word_width(rde); out->writes_fl = out->clob_fl = ALL_FL; return true;
+    case 0x1B0:
+      out->kind = WK_CMPXCHG; out->width = 1; out->writes_fl = out->clob_fl = ALL_FL; return true;
+    case 0x1B1:
+      out->kind = WK_CMPXCHG; out->width = word_width(rde); out->writes_fl = out->clob_fl = ALL_FL; return true;
 
     /* BSF / BSR */
     case 0x1BC: case 0x1BD: {
@@ -728,7 +890,7 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
     case 0x1BA: {
       u8 ww = word_width(rde);
       u8 sub = (u8)ModrmReg(rde);
-      if ((ww != 4 && ww != 8) || sub < 4) break;
+      if ((ww != 4 && ww != 8) || sub < 4 || (has_lock && sub == 4)) break;
       out->kind = WK_BIT; out->subop = sub; /* 4..7 */
       out->form = 1; out->width = ww;
       out->writes_fl = out->clob_fl = CF;
@@ -743,26 +905,36 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
     /* Shifts & Rotates: ROL(0), ROR(1), SHL(4), SHR(5), SAR(7) */
     case 0x0C0: case 0x0C1: case 0x0D0: case 0x0D1: case 0x0D2: case 0x0D3: {
       u8 sub = (u8)ModrmReg(rde);
-      if (sub == 2 || sub == 3 || sub == 6) return false; /* RCL/RCR/SAL-alias? 4 is SHL/SAL */
+      if (sub == 2 || sub == 3 || sub == 6) return false;
       out->kind = WK_SHIFT; out->subop = sub;
       out->width = (mop == 0x0C0 || mop == 0x0D0 || mop == 0x0D2) ? 1 : word_width(rde);
       if (mop == 0x0C0 || mop == 0x0C1) out->form = 0;      /* imm8 */
       else if (mop == 0x0D0 || mop == 0x0D1) out->form = 1; /* 1 */
       else out->form = 2;                                   /* CL */
-      /* Only emit when flags are dead (conservative clob_fl=0 so live flags stay live) */
-      out->writes_fl = ALL_FL;
-      out->clob_fl = 0;
+      if (out->form <= 1 && (sub == 4 || sub == 5 || sub == 7)) {
+        u32 cnt = (out->form == 1) ? 1u : ((u32)out->uimm0 & (out->width == 8 ? 63u : 31u));
+        if (cnt == 0) {
+          out->writes_fl = 0;
+          out->clob_fl = 0;
+        } else {
+          out->writes_fl = CF | ZF | SF | PF | (cnt == 1 ? OF : 0);
+          out->clob_fl = ALL_FL;
+        }
+      } else {
+        out->writes_fl = ALL_FL;
+        out->clob_fl = 0;
+      }
       return true;
     }
 
-    /* IMUL (single-reg result, only when flags dead) */
+    /* IMUL (2-op / 3-op signed multiply with full CF|OF support) */
     case 0x1AF:
       out->kind = WK_IMUL; out->width = word_width(rde); out->form = 0;
-      out->writes_fl = ALL_FL; out->clob_fl = ALL_FL;
+      out->writes_fl = CF | OF; out->clob_fl = ALL_FL;
       return true;
     case 0x069: case 0x06B:
       out->kind = WK_IMUL; out->width = word_width(rde); out->form = 1;
-      out->writes_fl = ALL_FL; out->clob_fl = ALL_FL;
+      out->writes_fl = CF | OF; out->clob_fl = ALL_FL;
       return true;
 
     /* JCC / JMP */
@@ -858,12 +1030,42 @@ static bool classify_insn(const struct XedDecodedInst *x, u64 pc, struct WInsn *
       out->kind = WK_XMM_MOV; out->form = 0; out->subop = 1; return true;
     case 0x16E: /* movd/movq xmm, r/m32|64 */
       if (!Osz(rde)) break;
-      out->kind = WK_XMM_MOVG; out->width = Rexw(rde) ? 8 : 4; return true;
+      out->kind = WK_XMM_MOVG; out->form = 0; out->width = Rexw(rde) ? 8 : 4; return true;
+    case 0x17E: /* movd/movq r/m32|64, xmm (66 0F 7E; F3 0F 7E handled above) */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_MOVG; out->form = 1; out->width = Rexw(rde) ? 8 : 4; return true;
+    case 0x1D6: /* movq xmm/m64, xmm (66 0F D6) */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_MOVQ; out->form = 0; return true;
     case 0x157: /* xorps/xorpd xmm, xmm/m128 */
       out->kind = WK_XMM_XOR; out->subop = 1; return true;
     case 0x1EF: /* pxor xmm, xmm/m128 (Osz required, else MMX) */
       if (!Osz(rde)) break;
       out->kind = WK_XMM_XOR; out->subop = 1; return true;
+    case 0x154: /* andps/andpd */
+      out->kind = WK_XMM_BIN; out->subop = 0; return true;
+    case 0x1DB: /* pand */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_BIN; out->subop = 0; return true;
+    case 0x155: /* andnps/andnpd */
+      out->kind = WK_XMM_BIN; out->subop = 1; return true;
+    case 0x1DF: /* pandn */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_BIN; out->subop = 1; return true;
+    case 0x156: /* orps/orpd */
+      out->kind = WK_XMM_BIN; out->subop = 2; return true;
+    case 0x1EB: /* por */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_BIN; out->subop = 2; return true;
+    case 0x16C: /* punpcklqdq */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_BIN; out->subop = 3; return true;
+    case 0x16D: /* punpckhqdq */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_BIN; out->subop = 4; return true;
+    case 0x170: /* pshufd xmm, xmm/m128, imm8 */
+      if (!Osz(rde)) break;
+      out->kind = WK_XMM_SHUF; return true;
   }
   if (UNLIKELY(stats)) {
     atomic_fetch_add_explicit(&g_wjit_stats.unhand[mop & 1023u], 1, memory_order_relaxed);
@@ -911,7 +1113,8 @@ static bool in_window(u64 base, u64 pc) {
 }
 
 /* Build CFG region by BFS, splitting blocks if a jump lands in the middle of one. */
-static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bool stats) {
+static bool build_region(struct WjitState *st, struct Machine *m, u64 entry_pc, struct WRegion *rg) {
+  bool stats = st->stats;
   memset(rg, 0, sizeof(*rg));
   u64 queue[WJIT_MAX_BLOCKS * 2];
   u32 qh = 0, qt = 0;
@@ -967,8 +1170,20 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
       }
       struct XedDecodedInst x;
       struct WInsn insn;
-      if (!decode_ro_insn(m, cur, &x) || !classify_insn(&x, cur, &insn, stats)) {
+      if (!decode_ro_insn(m, cur, &x)) {
         b->exit_pc[0] = cur;
+        break;
+      }
+      if (!classify_insn(&x, cur, &insn, stats)) {
+        b->exit_pc[0] = cur;
+        /* Queue post-instruction PC so stepping 1 unsupported insn re-enters this module immediately! */
+        u32 umop = (u32)Mopcode(x.op.rde);
+        u64 after = cur + Oplength(x.op.rde);
+        if (after > cur && in_window(entry_pc, after) && qt < ARRAYLEN(queue) &&
+            umop != 0x0CC && umop != 0x10B && umop != 0x0F4 &&
+            umop != 0x0EB && umop != 0x0E9 && umop != 0x0C3 && umop != 0x0C2 && umop != 0x0CF) {
+          queue[qt++] = after;
+        }
         break;
       }
       rg->insns[rg->ninsns++] = insn;
@@ -991,9 +1206,14 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
       } else if (insn.kind == WK_CALL) {
         u64 tgt = insn.next_pc + (u64)insn.disp;
         b->exit_pc[0] = tgt;
-        /* Also discover post-call return site so ret re-enters this module directly! */
+        /* Queue post-call return site first; skip inlining callees already compiled in cache */
         if (in_window(entry_pc, insn.next_pc) && qt < ARRAYLEN(queue)) queue[qt++] = insn.next_pc;
-        if (in_window(entry_pc, tgt) && qt < ARRAYLEN(queue)) queue[qt++] = tgt;
+        if (in_window(entry_pc, tgt) && qt < ARRAYLEN(queue)) {
+          struct WjitSlot *ts = wjit_find(st, tgt);
+          if (!(ts->pc == tgt && ts->handle > 0)) {
+            queue[qt++] = tgt;
+          }
+        }
         break;
       } else if (insn.kind == WK_CALL_IND) {
         b->exit_pc[0] = 0;
@@ -1020,13 +1240,38 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
     rg->nblocks++;
   }
 
-  if (rg->nblocks == 0 || rg->ninsns < 3) return false;
+  if (rg->nblocks == 0 || rg->ninsns == 0) return false;
 
   /* Resolve internal successor indices */
   for (u32 bi = 0; bi < rg->nblocks; bi++) {
     struct WBlock *b = &rg->blocks[bi];
     b->succ[0] = b->exit_pc[0] ? (i16)find_block_by_pc(rg, b->exit_pc[0]) : -1;
     b->succ[1] = b->exit_pc[1] ? (i16)find_block_by_pc(rg, b->exit_pc[1]) : -1;
+  }
+
+  /* Collect internal post-CALL return sites for zero-exit intra-module WK_RET dispatch */
+  rg->n_ret_blks = 0;
+  rg->ret_pc_min = UINT64_MAX;
+  rg->ret_pc_max = 0;
+  for (u32 bi = 0; bi < rg->nblocks && rg->n_ret_blks < WJIT_MAX_RET_BLKS; bi++) {
+    const struct WBlock *b = &rg->blocks[bi];
+    if (b->num_insns == 0) continue;
+    const struct WInsn *last = &rg->insns[b->first_insn + b->num_insns - 1];
+    if (last->kind == WK_CALL || last->kind == WK_CALL_IND) {
+      i32 rb = find_block_by_pc(rg, last->next_pc);
+      if (rb >= 0 && rg->blocks[rb].num_insns > 0) {
+        bool dup = false;
+        for (u32 k = 0; k < rg->n_ret_blks; k++) {
+          if (rg->ret_blks[k] == (u16)rb) { dup = true; break; }
+        }
+        if (!dup) {
+          rg->ret_blks[rg->n_ret_blks++] = (u16)rb;
+          u64 rpc = rg->blocks[rb].start_pc;
+          if (rpc < rg->ret_pc_min) rg->ret_pc_min = rpc;
+          if (rpc > rg->ret_pc_max) rg->ret_pc_max = rpc;
+        }
+      }
+    }
   }
 
   /* Backward flag liveness analysis (fixed-point) */
@@ -1074,16 +1319,23 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
 
     if (pass == 1) break;
 
-    /* Trim blocks at any shift/dshift/imul that actually needs live flags (fallback to interpreter) */
+    /* Trim blocks at any shift/dshift that still needs live flags and isn't constant SHL/SHR/SAR */
     bool trimmed = false;
     for (u32 bi = 0; bi < rg->nblocks; bi++) {
       struct WBlock *b = &rg->blocks[bi];
       for (u32 ii = 0; ii < b->num_insns; ii++) {
         struct WInsn *in = &rg->insns[b->first_insn + ii];
-        if ((in->kind == WK_SHIFT || in->kind == WK_DSHIFT || in->kind == WK_IMUL) && in->needed_fl != 0) {
+        bool needs_trim = false;
+        if (in->kind == WK_DSHIFT && in->needed_fl != 0) {
+          needs_trim = true;
+        } else if (in->kind == WK_SHIFT && in->needed_fl != 0) {
+          if (!(in->form <= 1 && (in->subop == 4 || in->subop == 5 || in->subop == 7))) {
+            needs_trim = true;
+          }
+        }
+        if (needs_trim) {
           if (UNLIKELY(stats)) {
-            if (in->kind == WK_IMUL) atomic_fetch_add_explicit(&g_wjit_stats.trim_imul, 1, memory_order_relaxed);
-            else atomic_fetch_add_explicit(&g_wjit_stats.trim_shift, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_wjit_stats.trim_shift, 1, memory_order_relaxed);
           }
           if (ii == 0 && bi == 0) return false;
           b->num_insns = (u16)ii;
@@ -1162,7 +1414,9 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
                        (in->kind == WK_PUSH && in->form == 1) ||
                        in->kind == WK_JMP_IND || in->kind == WK_CALL_IND ||
                        in->kind == WK_XMM_MOV || in->kind == WK_XMM_MOVG ||
-                       in->kind == WK_XMM_XOR ||
+                       in->kind == WK_XMM_MOVQ || in->kind == WK_XMM_XOR ||
+                       in->kind == WK_XMM_BIN || in->kind == WK_XMM_SHUF ||
+                       in->kind == WK_POPCNT || in->kind == WK_XADD || in->kind == WK_CMPXCHG ||
                        in->kind == WK_CMOVCC || in->kind == WK_SETCC;
       if (has_modrm) {
         if (!IsModrmRegister(rde)) {
@@ -1172,7 +1426,8 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
             if (SibHasBase(rde)) rg->reg_read |= (u16)(1u << RexbBase(rde));
             if (SibHasIndex(rde)) rg->reg_read |= (u16)(1u << (Rexx(rde) << 3 | SibIndex(rde)));
           }
-        } else if (in->kind != WK_XMM_MOV && in->kind != WK_XMM_XOR) {
+        } else if (in->kind != WK_XMM_MOV && in->kind != WK_XMM_XOR &&
+                   in->kind != WK_XMM_MOVQ && in->kind != WK_XMM_BIN && in->kind != WK_XMM_SHUF) {
           u32 rm = (in->width == 1 || in->src_width == 1)
                        ? (kByteReg[RexRexb(rde)] >> 3) : (u32)RexbRm(rde);
           rg->reg_read |= (u16)(1u << rm);
@@ -1186,11 +1441,17 @@ static bool build_region(struct Machine *m, u64 entry_pc, struct WRegion *rg, bo
             (in->kind == WK_TEST && in->form == 0) ||
             in->kind == WK_IMUL || in->kind == WK_CMOVCC ||
             in->kind == WK_DSHIFT || (in->kind == WK_XCHG && in->form == 0) ||
-            in->kind == WK_BITSCAN || (in->kind == WK_BIT && in->form == 0)) {
+            in->kind == WK_BITSCAN || in->kind == WK_POPCNT ||
+            in->kind == WK_XADD || in->kind == WK_CMPXCHG ||
+            (in->kind == WK_BIT && in->form == 0)) {
           u32 rg_i = (in->width == 1) ? (kByteReg[RexRexr(rde)] >> 3) : (u32)RexrReg(rde);
           rg->reg_read |= (u16)(1u << rg_i);
           rg->reg_write |= (u16)(1u << rg_i);
         }
+      }
+      if (in->kind == WK_CMPXCHG) {
+        rg->reg_read |= 1u;
+        rg->reg_write |= 1u;
       }
       if (in->kind == WK_MOV && in->form == 3) {
         u32 r = (in->width == 1) ? (kByteReg[RexRexbSrm(rde)] >> 3) : (u32)RexbSrm(rde);
@@ -1258,11 +1519,13 @@ static inline u32 depth_exit(const struct WEmit *e) {
   return (e->rg->nblocks - e->cur_blk) + e->extra_depth;
 }
 
-/* Exit region cleanly to guest target_pc (constant). */
-static void emit_exit_const(struct WEmit *e, u64 target_pc) {
-  op_lget(e->b, L_M);
+/* Exit region cleanly to guest target_pc (constant).
+ * kind: 0 = normal (may tail-chain), 1 = budget exhausted (return 0 to C), 2 = fault/bailout (return 1 to C). */
+static void emit_exit_const(struct WEmit *e, u64 target_pc, i32 kind) {
   op_i64c(e->b, (i64)target_pc);
-  op_mem(e->b, 0x37, OFF_IP); /* i64.store m->ip */
+  op_lset(e->b, L_VA);
+  op_i32c(e->b, kind);
+  op_lset(e->b, L_T32);
   op_br(e->b, depth_exit(e));
 }
 
@@ -1329,7 +1592,7 @@ static void emit_tlb_lookup(struct WEmit *e, u32 size, u32 writable, u64 fault_p
     op_if(b, 0x40);
     e->extra_depth++;
     {
-      emit_exit_const(e, fault_pc);
+      emit_exit_const(e, fault_pc, 2);
     }
     op_end(b);
     e->extra_depth--;
@@ -1623,7 +1886,7 @@ static void emit_flags_arith(struct WEmit *e, u8 width, bool is_sub, bool preser
 static void emit_branch_to(struct WEmit *e, i16 target_blk, u64 target_pc) {
   struct WBuf *b = e->b;
   if (target_blk < 0) {
-    emit_exit_const(e, target_pc);
+    emit_exit_const(e, target_pc, 0);
     return;
   }
   if ((u32)target_blk <= e->cur_blk) {
@@ -1632,11 +1895,12 @@ static void emit_branch_to(struct WEmit *e, i16 target_blk, u64 target_pc) {
     op_i32c(b, 1);
     wb_u8(b, 0x6B); /* i32.sub */
     op_ltee(b, L_BUDGET);
-    wb_u8(b, 0x45); /* i32.eqz */
+    op_i32c(b, 0);
+    wb_u8(b, 0x4C); /* i32.le_s 0 */
     op_if(b, 0x40);
     e->extra_depth++;
     {
-      emit_exit_const(e, target_pc);
+      emit_exit_const(e, target_pc, 1);
     }
     op_end(b);
     e->extra_depth--;
@@ -2004,19 +2268,123 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
           emit_mask(e, w); op_lset(b, L_TMP2);
         }
       }
+      if (in->needed_fl != 0 && in->form <= 1 && (sub == 4 || sub == 5 || sub == 7)) {
+        u32 cnt = (in->form == 1) ? 1u : ((u32)in->uimm0 & (w == 8 ? 63u : 31u));
+        if (cnt > 0) {
+          u32 bits = (u32)w * 8u;
+          u32 clr = (CF | OF | AF | ZF | SF | 0xff000000u);
+          op_lget(b, L_FLAGS); op_i32c(b, (i32)~clr); wb_u8(b, 0x71);
+          if (in->needed_fl & ZF) {
+            op_lget(b, L_TMP2); wb_u8(b, 0x50);
+            op_i32c(b, FLAGS_ZF); wb_u8(b, 0x74); wb_u8(b, 0x72);
+          }
+          if (in->needed_fl & SF) {
+            op_lget(b, L_TMP2); op_i64c(b, (i64)(bits - 1u)); wb_u8(b, 0x88);
+            wb_u8(b, 0xA7); op_i32c(b, 1); wb_u8(b, 0x71);
+            op_i32c(b, FLAGS_SF); wb_u8(b, 0x74); wb_u8(b, 0x72);
+          }
+          if (in->needed_fl & PF) {
+            op_lget(b, L_TMP2); wb_u8(b, 0xA7);
+            op_i32c(b, 24); wb_u8(b, 0x74); wb_u8(b, 0x72);
+          }
+          if (in->needed_fl & CF) {
+            if (sub == 4) { /* SHL */
+              if (cnt <= bits) {
+                op_lget(b, L_TMP0);
+                if (bits > cnt) { op_i64c(b, (i64)(bits - cnt)); wb_u8(b, 0x88); }
+                wb_u8(b, 0xA7); op_i32c(b, 1); wb_u8(b, 0x71);
+                wb_u8(b, 0x72);
+              }
+            } else if (sub == 5) { /* SHR */
+              if (cnt <= bits) {
+                op_lget(b, L_TMP0);
+                if (cnt > 1) { op_i64c(b, (i64)(cnt - 1u)); wb_u8(b, 0x88); }
+                wb_u8(b, 0xA7); op_i32c(b, 1); wb_u8(b, 0x71);
+                wb_u8(b, 0x72);
+              }
+            } else { /* SAR */
+              u32 bitpos = (cnt < bits) ? (cnt - 1u) : (bits - 1u);
+              op_lget(b, L_TMP0);
+              if (bitpos > 0) { op_i64c(b, (i64)bitpos); wb_u8(b, 0x88); }
+              wb_u8(b, 0xA7); op_i32c(b, 1); wb_u8(b, 0x71);
+              wb_u8(b, 0x72);
+            }
+          }
+          if ((in->needed_fl & OF) && cnt == 1) {
+            if (sub == 4) { /* SHL by 1: OF = msb(res) ^ msb(orig) */
+              op_lget(b, L_TMP2); op_lget(b, L_TMP0); wb_u8(b, 0x85);
+              op_i64c(b, (i64)(bits - 1u)); wb_u8(b, 0x88);
+              wb_u8(b, 0xA7); op_i32c(b, 1); wb_u8(b, 0x71);
+              op_i32c(b, FLAGS_OF); wb_u8(b, 0x74); wb_u8(b, 0x72);
+            } else if (sub == 5) { /* SHR by 1: OF = msb(orig) */
+              op_lget(b, L_TMP0); op_i64c(b, (i64)(bits - 1u)); wb_u8(b, 0x88);
+              wb_u8(b, 0xA7); op_i32c(b, 1); wb_u8(b, 0x71);
+              op_i32c(b, FLAGS_OF); wb_u8(b, 0x74); wb_u8(b, 0x72);
+            }
+            /* SAR by 1: OF = 0 (already cleared) */
+          }
+          op_lset(b, L_FLAGS);
+        }
+      }
       if (is_mem) { op_lget(b, L_TMP2); emit_mem_store(e, w); }
       else { op_lget(b, L_TMP2); emit_set_reg(e, (w == 1) ? (u32)RexRexb(rde) : (u32)RexbRm(rde), w); }
       return;
     }
 
     case WK_IMUL: {
-      /* Guaranteed needed_fl == 0 */
       if (IsModrmRegister(rde)) emit_get_reg(e, (u32)RexbRm(rde), w);
       else { emit_ea(e, in); emit_tlb_lookup(e, w, 0, in->pc); emit_mem_load(e, w); }
-      if (in->form == 0) emit_get_reg(e, (u32)RexrReg(rde), w);
-      else op_i64c(b, (i64)in->uimm0);
-      wb_u8(b, 0x7E); /* i64.mul */
-      emit_set_reg(e, (u32)RexrReg(rde), w);
+      if (!(in->needed_fl & (CF | OF))) {
+        if (in->form == 0) emit_get_reg(e, (u32)RexrReg(rde), w);
+        else op_i64c(b, (i64)in->uimm0);
+        wb_u8(b, 0x7E); /* i64.mul */
+        emit_set_reg(e, (u32)RexrReg(rde), w);
+        return;
+      }
+      if (w < 8) {
+        emit_sext(e, w);
+        op_lset(b, L_TMP0);
+        if (in->form == 0) { emit_get_reg(e, (u32)RexrReg(rde), w); emit_sext(e, w); }
+        else { op_i64c(b, (i64)in->uimm0); emit_sext(e, w); }
+        op_lget(b, L_TMP0);
+        wb_u8(b, 0x7E); /* i64.mul (exact signed product fits in i64) */
+        op_ltee(b, L_TMP3);
+        emit_set_reg(e, (u32)RexrReg(rde), w);
+        op_lget(b, L_FLAGS); op_i32c(b, (i32)~(CF | OF)); wb_u8(b, 0x71);
+        op_i32c(b, CF | OF); op_i32c(b, 0);
+        op_lget(b, L_TMP3); op_lget(b, L_TMP3); emit_sext(e, w); wb_u8(b, 0x52);
+        op_select(b); wb_u8(b, 0x72); op_lset(b, L_FLAGS);
+      } else {
+        /* 64-bit signed IMUL with exact 128-bit CF|OF check */
+        op_lset(b, L_TMP0);
+        if (in->form == 0) emit_get_reg(e, (u32)RexrReg(rde), 8);
+        else op_i64c(b, (i64)in->uimm0);
+        op_lset(b, L_TMP1);
+        op_lget(b, L_TMP0); op_i64c(b, 0xffffffffLL); wb_u8(b, 0x83); op_lset(b, L_TMP2);
+        op_lget(b, L_TMP0); op_i64c(b, 32); wb_u8(b, 0x88); op_lset(b, L_TMP3);
+        op_lget(b, L_TMP1); op_i64c(b, 0xffffffffLL); wb_u8(b, 0x83); op_lset(b, L_TMP4);
+        op_lget(b, L_TMP1); op_i64c(b, 32); wb_u8(b, 0x88); op_lset(b, L_VA);
+        op_lget(b, L_TMP2); op_lget(b, L_TMP4); wb_u8(b, 0x7E); op_i64c(b, 32); wb_u8(b, 0x88);
+        op_lget(b, L_TMP2); op_lget(b, L_VA); wb_u8(b, 0x7E); op_lset(b, L_TMP2);
+        op_lget(b, L_TMP3); op_lget(b, L_TMP4); wb_u8(b, 0x7E); op_lset(b, L_TMP4);
+        op_lget(b, L_TMP3); op_lget(b, L_VA); wb_u8(b, 0x7E); op_lset(b, L_TMP3);
+        op_lget(b, L_TMP2); op_i64c(b, 0xffffffffLL); wb_u8(b, 0x83); wb_u8(b, 0x7C);
+        op_lget(b, L_TMP4); op_i64c(b, 0xffffffffLL); wb_u8(b, 0x83); wb_u8(b, 0x7C);
+        op_i64c(b, 32); wb_u8(b, 0x88);
+        op_lget(b, L_TMP3); wb_u8(b, 0x7C);
+        op_lget(b, L_TMP2); op_i64c(b, 32); wb_u8(b, 0x88); wb_u8(b, 0x7C);
+        op_lget(b, L_TMP4); op_i64c(b, 32); wb_u8(b, 0x88); wb_u8(b, 0x7C);
+        op_lget(b, L_TMP0); op_i64c(b, 63); wb_u8(b, 0x87); op_lget(b, L_TMP1); wb_u8(b, 0x83); wb_u8(b, 0x7D);
+        op_lget(b, L_TMP1); op_i64c(b, 63); wb_u8(b, 0x87); op_lget(b, L_TMP0); wb_u8(b, 0x83); wb_u8(b, 0x7D);
+        op_lset(b, L_TMP2); /* hi_s */
+        op_lget(b, L_TMP0); op_lget(b, L_TMP1); wb_u8(b, 0x7E);
+        op_ltee(b, L_TMP3);
+        op_lset(b, L_REG(RexrReg(rde)));
+        op_lget(b, L_FLAGS); op_i32c(b, (i32)~(CF | OF)); wb_u8(b, 0x71);
+        op_i32c(b, CF | OF); op_i32c(b, 0);
+        op_lget(b, L_TMP2); op_lget(b, L_TMP3); op_i64c(b, 63); wb_u8(b, 0x87); wb_u8(b, 0x52);
+        op_select(b); wb_u8(b, 0x72); op_lset(b, L_FLAGS);
+      }
       return;
     }
 
@@ -2158,6 +2526,16 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
     }
 
     case WK_XCHG: {
+      if (in->form == 0 && !IsModrmRegister(rde)) {
+        u32 r1 = (w == 1) ? (u32)RexRexr(rde) : (u32)RexrReg(rde);
+        emit_ea(e, in);
+        emit_tlb_lookup(e, w, 1, in->pc);
+        emit_mem_load(e, w); op_lset(b, L_TMP1);
+        emit_get_reg(e, r1, w); op_lset(b, L_TMP0);
+        op_lget(b, L_TMP0); emit_mem_store(e, w);
+        op_lget(b, L_TMP1); emit_set_reg(e, r1, w);
+        return;
+      }
       u32 r1, r2;
       if (in->form == 0) {
         r1 = (w == 1) ? (u32)RexRexr(rde) : (u32)RexrReg(rde);
@@ -2170,6 +2548,89 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
       emit_get_reg(e, r2, w); op_lset(b, L_TMP1);
       op_lget(b, L_TMP1); emit_set_reg(e, r1, w);
       op_lget(b, L_TMP0); emit_set_reg(e, r2, w);
+      return;
+    }
+
+    case WK_XADD: {
+      bool is_mem = !IsModrmRegister(rde);
+      u32 rsrc = (w == 1) ? (u32)RexRexr(rde) : (u32)RexrReg(rde);
+      if (is_mem) {
+        emit_ea(e, in);
+        emit_tlb_lookup(e, w, 1, in->pc);
+        emit_mem_load(e, w);
+      } else {
+        emit_get_reg(e, (w == 1) ? (u32)RexRexb(rde) : (u32)RexbRm(rde), w);
+      }
+      op_lset(b, L_TMP0); /* old dst */
+      emit_get_reg(e, rsrc, w); op_lset(b, L_TMP1); /* src */
+      op_lget(b, L_TMP0); op_lget(b, L_TMP1); wb_u8(b, 0x7C); /* i64.add */
+      emit_mask(e, w); op_lset(b, L_TMP3); /* sum (L_TMP2 is clobbered by emit_set_reg/mem_store) */
+      op_lget(b, L_TMP0); emit_set_reg(e, rsrc, w);
+      if (is_mem) { op_lget(b, L_TMP3); emit_mem_store(e, w); }
+      else { op_lget(b, L_TMP3); emit_set_reg(e, (w == 1) ? (u32)RexRexb(rde) : (u32)RexbRm(rde), w); }
+      op_lget(b, L_TMP3); op_lset(b, L_TMP2);
+      if (in->needed_fl & CF) {
+        op_lget(b, L_TMP2); op_lget(b, L_TMP0); wb_u8(b, 0x54); /* lt_u */
+        op_lset(b, L_T32);
+      }
+      emit_flags_arith(e, w, false, false, in->needed_fl);
+      return;
+    }
+
+    case WK_CMPXCHG: {
+      bool is_mem = !IsModrmRegister(rde);
+      u32 rsrc = (w == 1) ? (u32)RexRexr(rde) : (u32)RexrReg(rde);
+      if (is_mem) {
+        emit_ea(e, in);
+        emit_tlb_lookup(e, w, 1, in->pc);
+        emit_mem_load(e, w);
+      } else {
+        emit_get_reg(e, (w == 1) ? (u32)RexRexb(rde) : (u32)RexbRm(rde), w);
+      }
+      op_lset(b, L_TMP1); /* cur dst */
+      emit_get_reg(e, 0, w); op_lset(b, L_TMP0); /* acc */
+      emit_get_reg(e, rsrc, w); op_lset(b, L_TMP3); /* replacement src */
+      if (in->needed_fl) {
+        op_lget(b, L_TMP0); op_lget(b, L_TMP1); wb_u8(b, 0x7D); /* sub */
+        emit_mask(e, w); op_lset(b, L_TMP2);
+        if (in->needed_fl & CF) {
+          op_lget(b, L_TMP0); op_lget(b, L_TMP1); wb_u8(b, 0x54);
+          op_lset(b, L_T32);
+        }
+        emit_flags_arith(e, w, true, false, in->needed_fl);
+      }
+      op_lget(b, L_TMP0); op_lget(b, L_TMP1); wb_u8(b, 0x51); /* i64.eq */
+      op_if(b, 0x40);
+      e->extra_depth++;
+      {
+        if (is_mem) { op_lget(b, L_TMP3); emit_mem_store(e, w); }
+        else { op_lget(b, L_TMP3); emit_set_reg(e, (w == 1) ? (u32)RexRexb(rde) : (u32)RexbRm(rde), w); }
+      }
+      op_else(b);
+      {
+        op_lget(b, L_TMP1); emit_set_reg(e, 0, w);
+      }
+      op_end(b);
+      e->extra_depth--;
+      return;
+    }
+
+    case WK_POPCNT: {
+      if (IsModrmRegister(rde)) emit_get_reg(e, (u32)RexbRm(rde), w);
+      else { emit_ea(e, in); emit_tlb_lookup(e, w, 0, in->pc); emit_mem_load(e, w); }
+      op_ltee(b, L_TMP0);
+      wb_u8(b, 0x7B); /* i64.popcnt */
+      emit_set_reg(e, (u32)RexrReg(rde), w);
+      if (in->needed_fl) {
+        op_lget(b, L_FLAGS); op_i32c(b, (i32)~(CF | ZF | SF | OF | AF | PF)); wb_u8(b, 0x71);
+        if (in->needed_fl & ZF) {
+          op_i32c(b, ZF); op_i32c(b, 0);
+          op_lget(b, L_TMP0); wb_u8(b, 0x50); /* eqz */
+          op_select(b);
+          wb_u8(b, 0x72);
+        }
+        op_lset(b, L_FLAGS);
+      }
       return;
     }
 
@@ -2186,6 +2647,33 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
       if (IsModrmRegister(rde)) emit_get_reg(e, (u32)RexbRm(rde), w);
       else { emit_ea(e, in); emit_tlb_lookup(e, w, 0, in->pc); emit_mem_load(e, w); }
       op_ltee(b, L_TMP0);
+      if (in->subop >= 2) {
+        /* TZCNT (2) / LZCNT (3): Wasm ctz/clz natively return 32/64 on 0! */
+        if (w == 4) {
+          wb_u8(b, 0xA7); /* i32.wrap_i64 */
+          wb_u8(b, in->subop == 2 ? 0x68 : 0x67); /* i32.ctz / i32.clz */
+          wb_u8(b, 0xAD); /* i64.extend_i32_u */
+        } else {
+          wb_u8(b, in->subop == 2 ? 0x7A : 0x79); /* i64.ctz / i64.clz */
+        }
+        op_ltee(b, L_TMP1);
+        emit_set_reg(e, (u32)RexrReg(rde), w);
+        if (in->needed_fl & (CF | ZF)) {
+          op_lget(b, L_FLAGS); op_i32c(b, (i32)~(CF | ZF)); wb_u8(b, 0x71);
+          if (in->needed_fl & CF) {
+            op_lget(b, L_TMP0); wb_u8(b, 0x50); /* CF = (src == 0) */
+            wb_u8(b, 0x72);
+          }
+          if (in->needed_fl & ZF) {
+            op_i32c(b, ZF); op_i32c(b, 0);
+            op_lget(b, L_TMP1); wb_u8(b, 0x50); /* ZF = (res == 0) */
+            op_select(b);
+            wb_u8(b, 0x72);
+          }
+          op_lset(b, L_FLAGS);
+        }
+        return;
+      }
       wb_u8(b, 0x50); /* i64.eqz */
       op_if(b, 0x40);
       e->extra_depth++;
@@ -2379,7 +2867,27 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
       if (IsModrmRegister(rde)) emit_get_reg(e, (u32)RexbRm(rde), 8);
       else { emit_ea(e, in); emit_tlb_lookup(e, 8, 0, in->pc); emit_mem_load(e, 8); }
       op_lset(b, L_TMP0);
-      op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, OFF_IP);
+      /* Fast intra-module dispatch when indirect jump targets entry or current block */
+      op_lget(b, L_TMP0); op_i64c(b, (i64)e->rg->blocks[0].start_pc); wb_u8(b, 0x51);
+      op_if(b, 0x40);
+      e->extra_depth++;
+      {
+        emit_branch_to(e, 0, e->rg->blocks[0].start_pc);
+      }
+      op_end(b);
+      e->extra_depth--;
+      if (e->cur_blk != 0) {
+        op_lget(b, L_TMP0); op_i64c(b, (i64)e->rg->blocks[e->cur_blk].start_pc); wb_u8(b, 0x51);
+        op_if(b, 0x40);
+        e->extra_depth++;
+        {
+          emit_branch_to(e, (i16)e->cur_blk, e->rg->blocks[e->cur_blk].start_pc);
+        }
+        op_end(b);
+        e->extra_depth--;
+      }
+      op_lget(b, L_TMP0); op_lset(b, L_VA);
+      op_i32c(b, 0); op_lset(b, L_T32);
       op_br(b, depth_exit(e));
       return;
     }
@@ -2412,7 +2920,8 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
       emit_tlb_lookup(e, 8, 1, in->pc);
       op_i64c(b, (i64)in->next_pc); emit_mem_store(e, 8);
       op_lget(b, L_VA); op_lset(b, L_REG(4));
-      op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, OFF_IP);
+      op_lget(b, L_TMP0); op_lset(b, L_VA);
+      op_i32c(b, 0); op_lset(b, L_T32);
       op_br(b, depth_exit(e));
       return;
     }
@@ -2424,7 +2933,41 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
       op_lget(b, L_REG(4));
       op_i64c(b, (i64)(8u + (in->form ? (u32)(in->uimm0 & 0xffffu) : 0u)));
       wb_u8(b, 0x7C); op_lset(b, L_REG(4));
-      op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, OFF_IP);
+      /* Fast intra-module return dispatch when returning to a call site inside this region! */
+      if (e->rg->n_ret_blks > 0) {
+        op_lget(b, L_TMP0); op_i64c(b, (i64)e->rg->ret_pc_min); wb_u8(b, 0x5A); /* ge_u */
+        op_lget(b, L_TMP0); op_i64c(b, (i64)e->rg->ret_pc_max); wb_u8(b, 0x58); /* le_u */
+        wb_u8(b, 0x71); /* i32.and */
+        op_if(b, 0x40);
+        e->extra_depth++;
+        {
+          op_lget(b, L_BUDGET); op_i32c(b, 1); wb_u8(b, 0x6B);
+          op_ltee(b, L_BUDGET); op_i32c(b, 0); wb_u8(b, 0x4A); /* i32.gt_s 0 */
+          op_if(b, 0x40);
+          e->extra_depth++;
+          {
+            for (u32 k = 0; k < e->rg->n_ret_blks; k++) {
+              u32 rb = e->rg->ret_blks[k];
+              op_lget(b, L_TMP0);
+              op_i64c(b, (i64)e->rg->blocks[rb].start_pc);
+              wb_u8(b, 0x51); /* i64.eq */
+              op_if(b, 0x40);
+              e->extra_depth++;
+              op_i32c(b, (i32)rb);
+              op_lset(b, L_BLK);
+              op_br(b, depth_dispatch(e));
+              op_end(b);
+              e->extra_depth--;
+            }
+          }
+          op_end(b);
+          e->extra_depth--;
+        }
+        op_end(b);
+        e->extra_depth--;
+      }
+      op_lget(b, L_TMP0); op_lset(b, L_VA);
+      op_i32c(b, 0); op_lset(b, L_T32);
       op_br(b, depth_exit(e));
       return;
     }
@@ -2448,7 +2991,7 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
           op_lget(b, L_VA); wb_u8(b, 0xA7); op_i32c(b, 15); wb_u8(b, 0x71);
           op_if(b, 0x40);
           e->extra_depth++;
-          emit_exit_const(e, in->pc);
+          emit_exit_const(e, in->pc, 2);
           op_end(b);
           e->extra_depth--;
         }
@@ -2468,11 +3011,133 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
 
     case WK_XMM_MOVG: {
       u32 xoff = OFF_XMM + (u32)RexrReg(rde) * 16u;
-      if (IsModrmRegister(rde)) emit_get_reg(e, (u32)RexbRm(rde), w);
-      else { emit_ea(e, in); emit_tlb_lookup(e, w, 0, in->pc); emit_mem_load(e, w); }
-      op_lset(b, L_TMP0);
-      op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, xoff);
-      op_lget(b, L_M); op_i64c(b, 0); op_mem(b, 0x37, xoff + 8u);
+      if (in->form == 0) {
+        /* movd/movq xmm, r/m32|64 */
+        if (IsModrmRegister(rde)) emit_get_reg(e, (u32)RexbRm(rde), w);
+        else { emit_ea(e, in); emit_tlb_lookup(e, w, 0, in->pc); emit_mem_load(e, w); }
+        op_lset(b, L_TMP0);
+        op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, xoff);
+        op_lget(b, L_M); op_i64c(b, 0); op_mem(b, 0x37, xoff + 8u);
+      } else {
+        /* movd/movq r/m32|64, xmm */
+        if (IsModrmRegister(rde)) {
+          op_lget(b, L_M); op_mem(b, 0x29, xoff);
+          if (w == 4) emit_mask(e, 4);
+          emit_set_reg(e, (u32)RexbRm(rde), w);
+        } else {
+          emit_ea(e, in);
+          emit_tlb_lookup(e, w, 1, in->pc);
+          op_lget(b, L_M); op_mem(b, 0x29, xoff);
+          emit_mem_store(e, w);
+        }
+      }
+      return;
+    }
+
+    case WK_XMM_MOVQ: {
+      u32 xoff = OFF_XMM + (u32)RexrReg(rde) * 16u;
+      if (in->form == 1) {
+        /* F3 0F 7E: movq xmm, xmm/m64 */
+        if (IsModrmRegister(rde)) {
+          u32 rmoff = OFF_XMM + (u32)RexbRm(rde) * 16u;
+          op_lget(b, L_M); op_mem(b, 0x29, rmoff); op_lset(b, L_TMP0);
+        } else {
+          emit_ea(e, in); emit_tlb_lookup(e, 8, 0, in->pc); emit_mem_load(e, 8); op_lset(b, L_TMP0);
+        }
+        op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, xoff);
+        op_lget(b, L_M); op_i64c(b, 0); op_mem(b, 0x37, xoff + 8u);
+      } else {
+        /* 66 0F D6: movq xmm/m64, xmm */
+        if (IsModrmRegister(rde)) {
+          u32 rmoff = OFF_XMM + (u32)RexbRm(rde) * 16u;
+          op_lget(b, L_M); op_mem(b, 0x29, xoff); op_lset(b, L_TMP0);
+          op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, rmoff);
+          op_lget(b, L_M); op_i64c(b, 0); op_mem(b, 0x37, rmoff + 8u);
+        } else {
+          emit_ea(e, in); emit_tlb_lookup(e, 8, 1, in->pc);
+          op_lget(b, L_M); op_mem(b, 0x29, xoff); emit_mem_store(e, 8);
+        }
+      }
+      return;
+    }
+
+    case WK_XMM_BIN: {
+      /* subop: 0=PAND/ANDP, 1=PANDN/ANDNP, 2=POR/ORP, 3=PUNPCKLQDQ, 4=PUNPCKHQDQ */
+      u32 xoff = OFF_XMM + (u32)RexrReg(rde) * 16u;
+      if (IsModrmRegister(rde)) {
+        u32 rmoff = OFF_XMM + (u32)RexbRm(rde) * 16u;
+        op_lget(b, L_M); op_mem(b, 0x29, rmoff); op_lset(b, L_TMP0);
+        op_lget(b, L_M); op_mem(b, 0x29, rmoff + 8u); op_lset(b, L_TMP1);
+      } else {
+        emit_ea(e, in);
+        op_lget(b, L_VA); wb_u8(b, 0xA7); op_i32c(b, 15); wb_u8(b, 0x71);
+        op_if(b, 0x40);
+        e->extra_depth++;
+        emit_exit_const(e, in->pc, 2);
+        op_end(b);
+        e->extra_depth--;
+        emit_tlb_lookup(e, 16, 0, in->pc);
+        op_lget(b, L_HP); op_mem(b, 0x29, 0); op_lset(b, L_TMP0);
+        op_lget(b, L_HP); op_mem(b, 0x29, 8); op_lset(b, L_TMP1);
+      }
+      if (in->subop == 3) { /* PUNPCKLQDQ: dst.hi = src.lo */
+        op_lget(b, L_M); op_lget(b, L_TMP0); op_mem(b, 0x37, xoff + 8u);
+      } else if (in->subop == 4) { /* PUNPCKHQDQ: dst.lo = dst.hi, dst.hi = src.hi */
+        op_lget(b, L_M); op_mem(b, 0x29, xoff + 8u); op_lset(b, L_TMP2);
+        op_lget(b, L_M); op_lget(b, L_TMP2); op_mem(b, 0x37, xoff);
+        op_lget(b, L_M); op_lget(b, L_TMP1); op_mem(b, 0x37, xoff + 8u);
+      } else if (in->subop == 1) { /* PANDN: dst = (~dst) & src */
+        op_lget(b, L_M);
+        op_lget(b, L_M); op_mem(b, 0x29, xoff); op_i64c(b, -1LL); wb_u8(b, 0x85);
+        op_lget(b, L_TMP0); wb_u8(b, 0x83); op_mem(b, 0x37, xoff);
+        op_lget(b, L_M);
+        op_lget(b, L_M); op_mem(b, 0x29, xoff + 8u); op_i64c(b, -1LL); wb_u8(b, 0x85);
+        op_lget(b, L_TMP1); wb_u8(b, 0x83); op_mem(b, 0x37, xoff + 8u);
+      } else { /* 0=PAND (0x83), 2=POR (0x84) */
+        u8 op = (in->subop == 0) ? 0x83 : 0x84;
+        op_lget(b, L_M); op_lget(b, L_M); op_mem(b, 0x29, xoff);
+        op_lget(b, L_TMP0); wb_u8(b, op); op_mem(b, 0x37, xoff);
+        op_lget(b, L_M); op_lget(b, L_M); op_mem(b, 0x29, xoff + 8u);
+        op_lget(b, L_TMP1); wb_u8(b, op); op_mem(b, 0x37, xoff + 8u);
+      }
+      return;
+    }
+
+    case WK_XMM_SHUF: {
+      /* 66 0F 70: PSHUFD xmm, xmm/m128, imm8 */
+      u32 xoff = OFF_XMM + (u32)RexrReg(rde) * 16u;
+      u8 imm = (u8)in->uimm0;
+      if (IsModrmRegister(rde)) {
+        u32 rmoff = OFF_XMM + (u32)RexbRm(rde) * 16u;
+        op_lget(b, L_M); op_mem(b, 0x29, rmoff); op_lset(b, L_TMP0);
+        op_lget(b, L_M); op_mem(b, 0x29, rmoff + 8u); op_lset(b, L_TMP1);
+      } else {
+        emit_ea(e, in);
+        op_lget(b, L_VA); wb_u8(b, 0xA7); op_i32c(b, 15); wb_u8(b, 0x71);
+        op_if(b, 0x40);
+        e->extra_depth++;
+        emit_exit_const(e, in->pc, 2);
+        op_end(b);
+        e->extra_depth--;
+        emit_tlb_lookup(e, 16, 0, in->pc);
+        op_lget(b, L_HP); op_mem(b, 0x29, 0); op_lset(b, L_TMP0);
+        op_lget(b, L_HP); op_mem(b, 0x29, 8); op_lset(b, L_TMP1);
+      }
+      for (u32 half = 0; half < 2; half++) {
+        u32 lo_sel = (imm >> (half * 4u)) & 3u;
+        u32 hi_sel = (imm >> (half * 4u + 2u)) & 3u;
+        op_lget(b, L_M);
+        /* low 32-bit lane */
+        op_lget(b, (lo_sel >= 2) ? L_TMP1 : L_TMP0);
+        if (lo_sel & 1) { op_i64c(b, 32); wb_u8(b, 0x88); }
+        else { op_i64c(b, 0xffffffffLL); wb_u8(b, 0x83); }
+        /* high 32-bit lane */
+        op_lget(b, (hi_sel >= 2) ? L_TMP1 : L_TMP0);
+        if (hi_sel & 1) { op_i64c(b, (i64)0xffffffff00000000ULL); wb_u8(b, 0x83); }
+        else { op_i64c(b, 32); wb_u8(b, 0x86); }
+        wb_u8(b, 0x84); /* i64.or */
+        op_mem(b, 0x37, xoff + half * 8u);
+      }
       return;
     }
 
@@ -2496,7 +3161,7 @@ static void emit_insn(struct WEmit *e, const struct WInsn *in, const struct WBlo
         op_lget(b, L_VA); wb_u8(b, 0xA7); op_i32c(b, 15); wb_u8(b, 0x71);
         op_if(b, 0x40);
         e->extra_depth++;
-        emit_exit_const(e, in->pc);
+        emit_exit_const(e, in->pc, 2);
         op_end(b);
         e->extra_depth--;
         emit_tlb_lookup(e, 16, 0, in->pc);
@@ -2525,18 +3190,18 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
   wb_bytes(mod, hdr, 8);
 
   /* Section 1: Type
-   *   type 0: (i32, i32) -> ()                      [run]
+   *   type 0: (i32, i32, i32) -> (i32)              [run(m, blk, budget) -> fault_flag]
    *   type 1: (i32, i32, i32, i32, i32) -> (i32)    [WasmJitTlbFill] */
   wb_uleb(&sec, 2);
-  wb_u8(&sec, 0x60); wb_uleb(&sec, 2); wb_u8(&sec, 0x7F); wb_u8(&sec, 0x7F); wb_uleb(&sec, 0);
+  wb_u8(&sec, 0x60); wb_uleb(&sec, 3); wb_u8(&sec, 0x7F); wb_u8(&sec, 0x7F); wb_u8(&sec, 0x7F); wb_uleb(&sec, 1); wb_u8(&sec, 0x7F);
   wb_u8(&sec, 0x60); wb_uleb(&sec, 5);
   for (int i = 0; i < 5; i++) wb_u8(&sec, 0x7F);
   wb_uleb(&sec, 1); wb_u8(&sec, 0x7F);
   wb_section(mod, 1, &sec);
 
-  /* Section 2: Import (env.memory, env.f) */
+  /* Section 2: Import (env.memory, env.f, and optionally env.t for tail-call chaining) */
   sec.len = 0;
-  wb_uleb(&sec, 2);
+  wb_uleb(&sec, st->can_chain ? 3 : 2);
   wb_str(&sec, "env"); wb_str(&sec, "memory"); wb_u8(&sec, 0x02);
   if (st->mem_shared) {
     wb_u8(&sec, 0x03); /* has_max | shared */
@@ -2547,6 +3212,9 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
     wb_uleb(&sec, 1);
   }
   wb_str(&sec, "env"); wb_str(&sec, "f"); wb_u8(&sec, 0x00); wb_uleb(&sec, 1);
+  if (st->can_chain) {
+    wb_str(&sec, "env"); wb_str(&sec, "t"); wb_u8(&sec, 0x01); wb_u8(&sec, 0x70); wb_u8(&sec, 0x00); wb_uleb(&sec, 0);
+  }
   wb_section(mod, 2, &sec);
 
   /* Section 3: Function (1 defined func: index 1, type 0) */
@@ -2560,12 +3228,12 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
   wb_section(mod, 7, &sec);
 
   /* Build function body */
-  /* Locals: 22 x i64 (2..23), 5 x i32 (24..28) */
+  /* Locals: 22 x i64 (3..24), 4 x i32 (25..28) */
   wb_uleb(&body, 2);
   wb_uleb(&body, 22); wb_u8(&body, 0x7E);
-  wb_uleb(&body, 5);  wb_u8(&body, 0x7F);
+  wb_uleb(&body, 4);  wb_u8(&body, 0x7F);
 
-  /* Prologue: load used GPRs, flags, budget */
+  /* Prologue: load used GPRs, flags (budget is param L_BUDGET=2) */
   for (u32 r = 0; r < 16; r++) {
     if (rg->reg_read & (1u << r)) {
       op_lget(&body, L_M);
@@ -2578,8 +3246,6 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
     op_mem(&body, 0x28, OFF_FLAGS);
     op_lset(&body, L_FLAGS);
   }
-  op_i32c(&body, WJIT_BUDGET);
-  op_lset(&body, L_BUDGET);
 
   /* Outer block $exit / loop $dispatch / nested block $b_(N-1)..$b_0 */
   op_block(&body, 0x40);
@@ -2591,7 +3257,7 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
   wb_u8(&body, 0x0E); /* br_table */
   wb_uleb(&body, rg->nblocks);
   for (u32 i = 0; i < rg->nblocks; i++) wb_uleb(&body, i);
-  wb_uleb(&body, rg->nblocks + 1u); /* default -> $exit */
+  wb_uleb(&body, 0); /* default -> block 0 (L_BLK is always < nblocks) */
 
   struct WEmit em = { .b = &body, .rg = rg, .cur_blk = 0, .extra_depth = 0 };
   for (u32 bi = 0; bi < rg->nblocks; bi++) {
@@ -2600,7 +3266,7 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
     em.extra_depth = 0;
     const struct WBlock *blk = &rg->blocks[bi];
     if (blk->num_insns == 0) {
-      emit_exit_const(&em, blk->start_pc);
+      emit_exit_const(&em, blk->start_pc, 2);
       continue;
     }
     const struct WInsn *prev_fused = 0;
@@ -2633,6 +3299,110 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
     op_lget(&body, L_FLAGS);
     op_mem(&body, 0x36, OFF_FLAGS);
   }
+  if (st->can_chain) {
+    u32 cache_base = (u32)(uintptr_t)&st->cache[0];
+    op_lget(&body, L_T32);
+    wb_u8(&body, 0x45); /* i32.eqz: chain only on normal exit (L_T32 == 0) */
+    op_if(&body, 0x40);
+    {
+      op_lget(&body, L_BUDGET);
+      op_i32c(&body, 1);
+      wb_u8(&body, 0x6B); /* i32.sub */
+      op_ltee(&body, L_BUDGET);
+      op_i32c(&body, 0);
+      wb_u8(&body, 0x4A); /* i32.gt_s */
+      op_if(&body, 0x40);
+      {
+        op_lget(&body, L_VA);
+        op_lget(&body, L_VA);
+        op_i64c(&body, 16);
+        wb_u8(&body, 0x88); /* i64.shr_u */
+        wb_u8(&body, 0x85); /* i64.xor */
+        op_i64c(&body, (i64)0x9e3779b97f4a7c15ULL);
+        wb_u8(&body, 0x7E); /* i64.mul */
+        op_i64c(&body, 32);
+        wb_u8(&body, 0x88); /* i64.shr_u */
+        wb_u8(&body, 0xA7); /* i32.wrap_i64 */
+        op_i32c(&body, (i32)(WJIT_CACHE_SLOTS - 1));
+        wb_u8(&body, 0x71); /* i32.and */
+        op_lset(&body, L_T32B);
+
+        /* Probe 0 */
+        op_i32c(&body, (i32)cache_base);
+        op_lget(&body, L_T32B);
+        op_i32c(&body, 4);
+        wb_u8(&body, 0x74); /* i32.shl */
+        wb_u8(&body, 0x6A); /* i32.add */
+        op_ltee(&body, L_HP);
+        op_mem(&body, 0x29, 0); /* slot.pc */
+        op_lget(&body, L_VA);
+        wb_u8(&body, 0x51); /* i64.eq */
+        op_if(&body, 0x40);
+        {
+          op_lget(&body, L_HP);
+          op_mem(&body, 0x28, 8); /* slot.handle */
+          op_ltee(&body, L_T32B);
+          op_i32c(&body, 0);
+          wb_u8(&body, 0x4A); /* i32.gt_s */
+          op_if(&body, 0x40);
+          {
+            op_lget(&body, L_M);
+            op_lget(&body, L_HP);
+            op_mem(&body, 0x28, 12); /* slot.blk */
+            op_lget(&body, L_BUDGET);
+            op_lget(&body, L_T32B);
+            wb_u8(&body, 0x13); wb_uleb(&body, 0); wb_uleb(&body, 0);
+          }
+          op_end(&body);
+        }
+        op_else(&body);
+        {
+          /* Probe 1 */
+          op_i32c(&body, (i32)cache_base);
+          op_lget(&body, L_T32B);
+          op_i32c(&body, 1);
+          wb_u8(&body, 0x6A); /* i32.add */
+          op_i32c(&body, (i32)(WJIT_CACHE_SLOTS - 1));
+          wb_u8(&body, 0x71); /* i32.and */
+          op_i32c(&body, 4);
+          wb_u8(&body, 0x74); /* i32.shl */
+          wb_u8(&body, 0x6A); /* i32.add */
+          op_ltee(&body, L_HP);
+          op_mem(&body, 0x29, 0); /* slot.pc */
+          op_lget(&body, L_VA);
+          wb_u8(&body, 0x51); /* i64.eq */
+          op_if(&body, 0x40);
+          {
+            op_lget(&body, L_HP);
+            op_mem(&body, 0x28, 8); /* slot.handle */
+            op_ltee(&body, L_T32B);
+            op_i32c(&body, 0);
+            wb_u8(&body, 0x4A); /* i32.gt_s */
+            op_if(&body, 0x40);
+            {
+              op_lget(&body, L_M);
+              op_lget(&body, L_HP);
+              op_mem(&body, 0x28, 12); /* slot.blk */
+              op_lget(&body, L_BUDGET);
+              op_lget(&body, L_T32B);
+              wb_u8(&body, 0x13); wb_uleb(&body, 0); wb_uleb(&body, 0);
+            }
+            op_end(&body);
+          }
+          op_end(&body);
+        }
+        op_end(&body);
+      }
+      op_end(&body);
+    }
+    op_end(&body);
+  }
+  op_lget(&body, L_M);
+  op_lget(&body, L_VA);
+  op_mem(&body, 0x37, OFF_IP); /* i64.store m->ip */
+  op_lget(&body, L_T32);
+  op_i32c(&body, 2);
+  wb_u8(&body, 0x46); /* i32.eq -> 1 on fault/bailout, 0 on normal/budget */
   op_end(&body); /* end function */
 
   /* Section 10: Code */
@@ -2652,13 +3422,29 @@ static bool emit_wasm_module(const struct WjitState *st, const struct WRegion *r
 /* Public Hook Called From Actor()                                            */
 /* -------------------------------------------------------------------------- */
 
-bool WasmJitTryRun(struct Machine *m) {
+static void wjit_record_step_one(struct Machine *m, u64 pc, bool is_zp) {
+  atomic_fetch_add_explicit(&g_wjit_stats.dyn_step_one, 1, memory_order_relaxed);
+  if (is_zp) atomic_fetch_add_explicit(&g_wjit_stats.dyn_step_zp, 1, memory_order_relaxed);
+  else atomic_fetch_add_explicit(&g_wjit_stats.dyn_step_bl, 1, memory_order_relaxed);
+  struct XedDecodedInst x;
+  if (decode_ro_insn(m, pc, &x)) {
+    u32 mop = (u32)Mopcode(x.op.rde);
+    if (is_zp) atomic_fetch_add_explicit(&g_wjit_stats.dyn_zp_mop[mop & 1023u], 1, memory_order_relaxed);
+    else atomic_fetch_add_explicit(&g_wjit_stats.dyn_bl_mop[mop & 1023u], 1, memory_order_relaxed);
+  }
+}
+
+/* Returns:
+ *   0 (WJIT_COLD):     JIT disabled or cold uncompiled code -> run normal 64-insn interpreter burst
+ *   1 (WJIT_RAN):      executed JIT code -> loop back to Actor() top
+ *   2 (WJIT_STEP_ONE): stopped at blacklisted/faulting insn -> interpret 1 insn then re-enter JIT */
+int WasmJitTryRun(struct Machine *m) {
   if (UNLIKELY(m->metal || m->mode.omode != XED_MODE_LONG || Cpl(m) != 3 ||
                m->insyscall || m->nofault)) {
-    return false;
+    return 0;
   }
   struct WjitState *st = wjit_get_state(m);
-  if (UNLIKELY(!st || st->disabled)) return false;
+  if (UNLIKELY(!st || st->disabled)) return 0;
 
   if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
     ResetTlb(m);
@@ -2667,47 +3453,56 @@ bool WasmJitTryRun(struct Machine *m) {
 
   bool ran = false;
 #ifdef VINE_COOP_THREADS
-  int max_chain = (m->system->machines && m->system->machines->next != m->system->machines) ? 8 : 64;
+  bool multi = CoopHasOtherRunnable(m);
+  int max_chain = multi ? 2 : 256;
+  u32 jit_budget = multi ? 64u : WJIT_BUDGET;
 #else
-  int max_chain = 64;
+  int max_chain = 256;
+  u32 jit_budget = WJIT_BUDGET;
 #endif
   for (int chain = 0; chain < max_chain; chain++) {
     u64 pc = m->ip;
     struct WjitSlot *slot = wjit_find(st, pc);
     if (LIKELY(slot->pc == pc)) {
-      if (UNLIKELY(slot->handle == -1)) return ran;
+      if (UNLIKELY(slot->handle == -1)) {
+        if (UNLIKELY(st->stats)) wjit_record_step_one(m, pc, false);
+        return 2; /* step 1 unsupported insn then re-enter JIT immediately */
+      }
       st->hits++;
       if (UNLIKELY(st->stats)) atomic_fetch_add_explicit(&g_wjit_stats.total_hits, 1, memory_order_relaxed);
+      int fault;
       if (slot->handle > 0) {
         wjit_fn_t fn = (wjit_fn_t)(uintptr_t)slot->handle;
-        fn(m, slot->blk);
+        fault = fn(m, slot->blk, jit_budget);
       } else {
-        wjit_call_js(-(slot->handle + 2), m, slot->blk);
+        fault = wjit_call_js(-(slot->handle + 2), m, slot->blk, jit_budget);
       }
-      if (UNLIKELY(m->ip == pc)) {
-        /* No progress (e.g. page-crossing, guard-page fault, or unaligned SSE at block start):
-         * let Blink's interpreter execute this instruction before re-entering JIT. */
-        return false;
+      if (UNLIKELY(fault != 0)) {
+        /* Page-crossing, guard-page fault, or unaligned SSE at m->ip:
+         * let Blink's interpreter execute 1 instruction before re-entering JIT. */
+        if (UNLIKELY(st->stats)) wjit_record_step_one(m, m->ip, true);
+        return 2;
       }
       ran = true;
-      if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire))) return true;
-      if (UNLIKELY(st->epoch != atomic_load_explicit(&m->system->wjit_epoch, memory_order_acquire))) return true;
+      if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire))) break;
+      if (UNLIKELY(st->epoch != atomic_load_explicit(&m->system->wjit_epoch, memory_order_acquire))) break;
       continue;
     }
 
-    if (st->modules >= WJIT_MAX_MODULES) return ran;
+    if (st->modules >= WJIT_MAX_MODULES) break;
 
     u32 hk = wjit_hash(pc) & (WJIT_HOT_BUCKETS - 1);
-    if (++st->hot[hk] < WJIT_HOT_THRESHOLD) return ran;
+    if (++st->hot[hk] < WJIT_HOT_THRESHOLD) break;
     st->hot[hk] = 0;
 
     /* Compile hot CFG region */
     struct WRegion *rg = (struct WRegion *)malloc(sizeof(*rg));
-    if (!rg) return ran;
-    if (!build_region(m, pc, rg, st->stats)) {
+    if (!rg) break;
+    if (!build_region(st, m, pc, rg)) {
       free(rg);
       wjit_insert(st, pc, -1, 0);
-      return ran;
+      if (UNLIKELY(st->stats)) wjit_record_step_one(m, pc, false);
+      return 2;
     }
 
     struct WBuf mod;
@@ -2721,7 +3516,8 @@ bool WasmJitTryRun(struct Machine *m) {
     if (handle == -1) {
       free(rg);
       wjit_insert(st, pc, -1, 0);
-      return ran;
+      if (UNLIKELY(st->stats)) wjit_record_step_one(m, pc, false);
+      return 2;
     }
 
     st->modules++;
@@ -2730,13 +3526,17 @@ bool WasmJitTryRun(struct Machine *m) {
       atomic_fetch_add_explicit(&g_wjit_stats.total_mods, 1, memory_order_relaxed);
       atomic_fetch_add_explicit(&g_wjit_stats.total_wasm_bytes, mod_bytes, memory_order_relaxed);
       if (st->modules <= 12 || (st->modules & 63) == 0) {
-        fprintf(stderr, "[wjit] mod#%u pc=%#llx blks=%u insns=%u wasm=%uB mode=%s hits=%llu\n",
-                st->modules, (unsigned long long)pc, rg->nblocks, rg->ninsns, mod_bytes,
+        fprintf(stderr, "[wjit] mod#%u pc=%#llx blks=%u insns=%u rets=%u wasm=%uB mode=%s hits=%llu\n",
+                st->modules, (unsigned long long)pc, rg->nblocks, rg->ninsns, rg->n_ret_blks, mod_bytes,
                 handle > 0 ? "table" : "js", (unsigned long long)st->hits);
       }
     }
     for (u32 bi = 0; bi < rg->nblocks; bi++) {
       if (rg->blocks[bi].num_insns > 0) {
+        if (bi > 0) {
+          struct WjitSlot *ex = wjit_find(st, rg->blocks[bi].start_pc);
+          if (ex->pc == rg->blocks[bi].start_pc && ex->handle > 0 && ex->blk == 0) continue;
+        }
         wjit_insert(st, rg->blocks[bi].start_pc, handle, bi);
       }
     }
@@ -2744,18 +3544,25 @@ bool WasmJitTryRun(struct Machine *m) {
 
     st->hits++;
     if (UNLIKELY(st->stats)) atomic_fetch_add_explicit(&g_wjit_stats.total_hits, 1, memory_order_relaxed);
+    int fault;
     if (handle > 0) {
       wjit_fn_t fn = (wjit_fn_t)(uintptr_t)handle;
-      fn(m, 0);
+      fault = fn(m, 0, jit_budget);
     } else {
-      wjit_call_js(-(handle + 2), m, 0);
+      fault = wjit_call_js(-(handle + 2), m, 0, jit_budget);
     }
-    if (UNLIKELY(m->ip == pc)) return false;
+    if (UNLIKELY(fault != 0)) {
+      if (UNLIKELY(st->stats)) wjit_record_step_one(m, m->ip, true);
+      return 2;
+    }
     ran = true;
-    if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire))) return true;
-    if (UNLIKELY(st->epoch != atomic_load_explicit(&m->system->wjit_epoch, memory_order_acquire))) return true;
+    if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire))) break;
+    if (UNLIKELY(st->epoch != atomic_load_explicit(&m->system->wjit_epoch, memory_order_acquire))) break;
   }
-  return ran;
+#ifdef VINE_COOP_THREADS
+  if (multi && ran) g_coop_budget = 0;
+#endif
+  return ran ? 1 : 0;
 }
 
 #endif /* __EMSCRIPTEN__ && !VINE_NO_WASM_JIT */

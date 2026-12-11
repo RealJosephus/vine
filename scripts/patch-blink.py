@@ -206,7 +206,7 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
     if "WasmJitTryRun(" not in t:
         old_rst = "void ResetTlb(struct Machine *);"
         assert old_rst in t
-        t = t.replace(old_rst, old_rst + "\nbool WasmJitTryRun(struct Machine *);", 1)
+        t = t.replace(old_rst, old_rst + "\nint WasmJitTryRun(struct Machine *);\nvoid WasmJitDumpStats(void);", 1)
     if "icache_pc[" not in t:
         old_ic = f"u64 icache[{entries}][kInstructionBytes / 8];"
         assert old_ic in t
@@ -455,9 +455,13 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
             "    }\n"
             "    if (LIKELY(m->mode.omode == XED_MODE_LONG)) {\n"
             "#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)\n"
-            "      if (WasmJitTryRun(m)) continue;\n"
+            "      int wjr = WasmJitTryRun(m);\n"
+            "      if (wjr == 1) continue;\n"
+            "      int burst = (wjr == 2) ? 1 : 64;\n"
+            "#else\n"
+            "      int burst = 64;\n"
             "#endif\n"
-            "      for (int burst = 64; burst--;) {\n"
+            "      for (; burst--;) {\n"
             "        u64 pc = m->ip;\n"
             "        unsigned key = (unsigned)pc & (ARRAYLEN(m->opcache->icache) - 1);\n"
             "        if (LIKELY(pc && m->opcache->icache_pc[key] == pc)) {\n"
@@ -572,7 +576,7 @@ def patch_coop_threads(root: Path) -> None:
             "#endif",
             1,
         )
-        old_decl = "bool WasmJitTryRun(struct Machine *);"
+        old_decl = "void WasmJitDumpStats(void);"
         assert old_decl in t
         t = t.replace(
             old_decl,
@@ -584,6 +588,8 @@ def patch_coop_threads(root: Path) -> None:
             "int CoopFutexWake(struct Machine *, i64, u32);\n"
             "int CoopSleepNs(struct Machine *, i64);\n"
             "void CoopYield(struct Machine *);\n"
+            "bool CoopHasOtherRunnable(struct Machine *);\n"
+            "void CoopPauseYield(struct Machine *);\n"
             "_Noreturn void CoopThreadExit(struct Machine *, int);\n"
             "void CoopKillOtherThreads(struct System *);\n"
             "void CoopBlink(struct Machine *);\n"
@@ -797,6 +803,23 @@ def patch_coop_threads(root: Path) -> None:
             1,
         )
         sc.write_text(t, encoding="utf-8")
+
+    # 6. time.c: yield cleanly on PAUSE (F3 90) when another cooperative thread is runnable
+    tc = root / "blink" / "time.c"
+    t = tc.read_text(encoding="utf-8")
+    if "CoopPauseYield(" not in t:
+        old_pause = "void OpPause(P) {"
+        assert old_pause in t
+        t = t.replace(
+            old_pause,
+            "void OpPause(P) {\n"
+            "#ifdef VINE_COOP_THREADS\n"
+            "  CoopPauseYield(m);\n"
+            "  return;\n"
+            "#endif",
+            1,
+        )
+        tc.write_text(t, encoding="utf-8")
 
 
 def patch_wasm(root: Path) -> None:

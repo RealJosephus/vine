@@ -152,7 +152,7 @@ class MemfsRpc {
       if (msg) return msg;
       if (this.exited) throw new Error(`vine runtime exited (code=${this.exitCode}): ${this.logs.slice(-5).join(" | ")}`);
       if (Date.now() > deadline) throw new Error(`timed out waiting for ${path} (${timeoutMs}ms)`);
-      await sleep(10);
+      await sleep(2);
     }
   }
 
@@ -180,13 +180,34 @@ class SteppedMemfsRpc extends MemfsRpc {
   constructor(mod, { stepQuanta } = {}) {
     super(mod);
     const hasDom = typeof globalThis.document !== "undefined";
-    // Smaller chunks on a DOM main thread keep UI responsive; workers/serverless use large chunks.
-    this.stepQuanta = stepQuanta ?? (hasDom ? 4000 : 250_000);
+    // On a DOM main thread, yield via MessageChannel (avoids HTML 4 ms setTimeout clamping)
+    // once every ~12 ms frame budget so UI stays responsive without stalling execution.
+    this.stepQuanta = stepQuanta ?? (hasDom ? 32_000 : 250_000);
     this.yieldToEventLoop = hasDom;
+    this._yieldSliceMs = 12;
+  }
+
+  _yieldMacrotask() {
+    if (typeof MessageChannel === "function") {
+      return new Promise((resolve) => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.close();
+          ch.port2.close();
+          resolve();
+        };
+        ch.port2.postMessage(null);
+      });
+    }
+    return sleep(0);
   }
 
   async _wait(path, timeoutMs, { allowExit = false } = {}) {
+    const nowFn = typeof performance !== "undefined" && typeof performance.now === "function"
+      ? () => performance.now()
+      : () => Date.now();
     const deadline = Date.now() + timeoutMs;
+    let lastYield = nowFn();
     let wake = 1;
     for (;;) {
       const msg = this._tryRead(path);
@@ -220,9 +241,11 @@ class SteppedMemfsRpc extends MemfsRpc {
       if (rc === 0) {
         // Guest slept internally before writing output; advance clock slightly and wake.
         if (typeof setTimeout === "function") await sleep(1);
+        lastYield = nowFn();
         wake = 1;
-      } else if (this.yieldToEventLoop) {
-        await sleep(0);
+      } else if (this.yieldToEventLoop && nowFn() - lastYield >= this._yieldSliceMs) {
+        await this._yieldMacrotask();
+        lastYield = nowFn();
       }
     }
   }

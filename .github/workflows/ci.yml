@@ -164,15 +164,31 @@ jobs:
                     env: { BLINK_WASM_JIT_STATS: process.env.STATS || "0" },
                     onLog: (l) => console.log(l),
                   });
+                  const openMs = Date.now() - t0;
                   try {
-                    const s = await cdm.openSession();
-                    const chal = await s.challenge(fromBase64(vec.pssh));
-                    const lic = await postLicense(vec.licenseUrl, chal, { token: vec.token });
-                    await s.update(lic);
-                    const r = await s.extractKey();
-                    console.log(`stats       : calls=${r.coreCalls} steps=${r.stepsUsed} verify=${r.verifyOk}/${r.verifyOk + r.verifyBad} extract=${r.extractMs}ms total=${Date.now() - t0}ms heapMB=${(cdm.wasmHeapBytes / 1048576).toFixed(1)}`);
-                    if (r.keyHex !== "15b2aaf906ebec6309d40f91289127b8" || r.verifyBad !== 0) process.exit(1);
-                    await s.close();
+                    const runOne = async () => {
+                      const a = Date.now();
+                      const s = await cdm.openSession();
+                      const chal = await s.challenge(fromBase64(vec.pssh));
+                      const tLic = Date.now();
+                      const lic = await postLicense(vec.licenseUrl, chal, { token: vec.token });
+                      const licMs = Date.now() - tLic;
+                      await s.update(lic);
+                      const r = await s.extractKey();
+                      const cpuMs = (Date.now() - a) - licMs;
+                      if (r.keyHex !== "15b2aaf906ebec6309d40f91289127b8" || r.verifyBad !== 0) process.exit(1);
+                      await s.close();
+                      return { r, cpuMs, licMs, wallMs: Date.now() - a };
+                    };
+                    const s1 = await runOne();
+                    const coldTotal = Date.now() - t0;
+                    let warmStr = "";
+                    if (process.env.NOJIT !== "1") {
+                      const s2 = await runOne();
+                      warmStr = ` warm_cpu=${s2.cpuMs}ms warm_ext=${s2.r.extractMs}ms`;
+                    }
+                    const r = s1.r;
+                    console.log(`stats       : open=${openMs}ms s1_cpu=${s1.cpuMs}ms lic=${s1.licMs}ms calls=${r.coreCalls} steps=${r.stepsUsed} verify=${r.verifyOk}/${r.verifyOk + r.verifyBad} extract=${r.extractMs}ms total=${coldTotal}ms${warmStr} heapMB=${(cdm.wasmHeapBytes / 1048576).toFixed(1)}`);
                   } finally { await cdm.close(); }
                 ' > out/$mode/log.txt 2>&1
                 ;;
@@ -183,7 +199,7 @@ jobs:
             wjit=$(grep '\[wjit\] SUMMARY' out/$mode/log.txt | tail -1 || true)
             echo "BENCH mode=$mode wall_ms=$ms $stats $wjit" | tee -a "$GITHUB_STEP_SUMMARY"
             if [ "$mode" = "pthread_jit" ] || [ "$mode" = "st_jit" ]; then
-              grep '\[wjit\]' out/$mode/log.txt | tail -20 || true
+              grep '\[wjit\]' out/$mode/log.txt | tail -35 || true
             fi
           done
           echo "::notice title=wasm-bench::$(tr '\n' '; ' < "$GITHUB_STEP_SUMMARY")"

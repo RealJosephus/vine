@@ -61,6 +61,7 @@ static int g_coop_exitcode;
 static u64 g_coop_switches;
 int g_coop_budget;
 static int g_coop_clamped;
+static bool g_coop_main_slept;
 
 static void coop_clamp_budget(int cap) {
   if (g_coop_budget > cap) {
@@ -214,6 +215,9 @@ int CoopSleepNs(struct Machine *m, i64 ns) {
   if (dl <= 0) dl = 1;
   m->coop_state = COOP_SLEEP;
   m->coop_deadline_ns = dl;
+  if (g_coop_step_mode && m->tid == m->system->pid) {
+    g_coop_main_slept = true;
+  }
   Put64(m->ax, 0);
   m->oplen = 0;
   siglongjmp(m->onhalt, kMachineCoopYield);
@@ -222,6 +226,18 @@ int CoopSleepNs(struct Machine *m, i64 ns) {
 void CoopYield(struct Machine *m) {
   if (m->sigdepth > 0 || IsOrphan(m)) return;
   Put64(m->ax, 0);
+  m->oplen = 0;
+  siglongjmp(m->onhalt, kMachineCoopYield);
+}
+
+static bool coop_has_other_runnable(struct System *s, struct Machine *cur);
+
+bool CoopHasOtherRunnable(struct Machine *m) {
+  return coop_has_other_runnable(m->system, m);
+}
+
+void CoopPauseYield(struct Machine *m) {
+  if (m->sigdepth > 0 || !coop_has_other_runnable(m->system, m)) return;
   m->oplen = 0;
   siglongjmp(m->onhalt, kMachineCoopYield);
 }
@@ -398,6 +414,9 @@ static int CoopRun(int max_quanta, int wake_sleep) {
     remaining -= used;
 
     if (rc == kMachineExitTrap) {
+#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)
+      WasmJitDumpStats();
+#endif
       int code = s->exitcode;
       FreeMachine(m);
       g_coop_cur = 0;
@@ -422,6 +441,10 @@ static int CoopRun(int max_quanta, int wake_sleep) {
           return 2;
         }
       }
+      if (g_coop_main_slept) {
+        g_coop_main_slept = false;
+        return 1; /* Main thread finished RPC/poll and slept: let JS check /rpc/ immediately */
+      }
       if (remaining <= 0) return 1;
       continue;
     }
@@ -440,6 +463,7 @@ void CoopBlink(struct Machine *m) {
   g_coop_done = false;
   g_coop_exitcode = 0;
   g_coop_switches = 0;
+  g_coop_main_slept = false;
   const char *dbg = getenv("VINE_COOP_DEBUG");
   g_coop_debug = (dbg && dbg[0] && dbg[0] != '0');
   const char *step = getenv("VINE_COOP_STEP");
