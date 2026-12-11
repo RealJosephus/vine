@@ -197,7 +197,7 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
             "};",
             1,
         )
-    t, n = re.subn(r"struct MachineTlb tlb\[\d+\];", "struct MachineTlb tlb[256];", t)
+    t, n = re.subn(r"struct MachineTlb tlb\[\d+\];", "struct MachineTlb tlb[8192];", t)
     assert n == 1
     if "wjit_epoch;" not in t:
         old_sys = "  _Atomic(bool) killer;"
@@ -543,7 +543,53 @@ def patch_wasm_fast(root: Path, entries: int) -> None:
         )
         a1.write_text(t, encoding="utf-8")
 
-    # 4. Install dynamic x86-64 -> WebAssembly JIT backend
+    # 4. Hide AVX/AVX2/FMA/BMI2/ADX from guest CPUID & XGETBV on Emscripten JIT builds so
+    # CPUID-dispatched libraries take 100% JIT-compiled SSE2/SSE4.2/GPR paths instead of
+    # falling back to Blink's VEX interpreter (which stays intact as a safe fallback).
+    cpuid = root / "blink" / "cpuid.c"
+    t = cpuid.read_text(encoding="utf-8")
+    if "VINE_NO_WASM_JIT" not in t:
+        old_c1 = "#ifndef DISABLE_AVX\n      cx |= 1 << 28;  // avx\n      cx |= 1 << 12;  // fma\n#endif"
+        assert old_c1 in t
+        t = t.replace(old_c1, "#if !defined(DISABLE_AVX) && (!defined(__EMSCRIPTEN__) || defined(VINE_NO_WASM_JIT))\n      cx |= 1 << 28;  // avx\n      cx |= 1 << 12;  // fma\n#endif", 1)
+        old_c7a = "#ifndef DISABLE_AVX\n          bx |= 1 << 5;  // avx2\n#endif"
+        assert old_c7a in t
+        t = t.replace(old_c7a, "#if !defined(DISABLE_AVX) && (!defined(__EMSCRIPTEN__) || defined(VINE_NO_WASM_JIT))\n          bx |= 1 << 5;  // avx2\n#endif", 1)
+        old_c7b = "#ifndef DISABLE_AVX\n#ifndef DISABLE_BMI2\n          bx |= 1 << 8;   // bmi2\n          bx |= 1 << 19;  // adx\n#endif\n#endif"
+        assert old_c7b in t
+        t = t.replace(old_c7b, "#if !defined(DISABLE_AVX) && !defined(DISABLE_BMI2) && (!defined(__EMSCRIPTEN__) || defined(VINE_NO_WASM_JIT))\n          bx |= 1 << 8;   // bmi2\n          bx |= 1 << 19;  // adx\n#endif", 1)
+        old_cd = "          ax = 7;    // x87, sse, and avx state are supported\n          bx = 832;  // size of xsave area for enabled components\n          cx = 832;  // size of xsave area for all components"
+        assert old_cd in t
+        t = t.replace(
+            old_cd,
+            "#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)\n"
+            "          ax = 3;    // x87 and sse state\n"
+            "          bx = 576;\n"
+            "          cx = 576;\n"
+            "#else\n"
+            + old_cd
+            + "\n#endif",
+            1,
+        )
+        cpuid.write_text(t, encoding="utf-8")
+
+    op101 = root / "blink" / "op101.c"
+    t = op101.read_text(encoding="utf-8")
+    if "VINE_NO_WASM_JIT" not in t:
+        old_xg = "  Put64(m->ax, 7);  // xcr0: x87, sse, and avx state are enabled"
+        assert old_xg in t
+        t = t.replace(
+            old_xg,
+            "#if defined(__EMSCRIPTEN__) && !defined(VINE_NO_WASM_JIT)\n"
+            "  Put64(m->ax, 3);  // xcr0: x87 and sse state\n"
+            "#else\n"
+            + old_xg
+            + "\n#endif",
+            1,
+        )
+        op101.write_text(t, encoding="utf-8")
+
+    # 5. Install dynamic x86-64 -> WebAssembly JIT backend
     jit_src = Path(__file__).resolve().parent / "wasm_jit.c"
     if jit_src.exists():
         shutil.copyfile(jit_src, root / "blink" / "wasm_jit.c")
